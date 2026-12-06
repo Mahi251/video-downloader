@@ -5,21 +5,21 @@ import json
 import logging
 import os
 import re
-import secrets
 import signal
 import sys
 import tempfile
-import time
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 import aiohttp
 
-from media import PLATFORMS, QUALITIES, UPLOAD_LIMIT, normalize_url
+from media import UPLOAD_LIMIT, normalize_url
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("clipfetch")
-MENU_TTL = 600
+QUEUE_LIMIT = 8
+DEFAULT_QUALITY = "720"
 PROGRESS_INTERVAL = 3
 
 
@@ -33,7 +33,9 @@ class TelegramError(Exception):
 
 
 class JobError(Exception):
-    pass
+    def __init__(self, message, *, retryable=False):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class Telegram:
@@ -119,6 +121,8 @@ class Telegram:
                 )
         except TimeoutError:
             raise TelegramError(0, reason="timeout") from None
+        except aiohttp.ClientConnectorError:
+            raise TelegramError(0, reason="connection_not_opened") from None
         except (aiohttp.ClientError, ValueError):
             raise TelegramError(0, reason="connection_or_protocol_error") from None
 
@@ -154,21 +158,17 @@ class Telegram:
         with path.open("rb") as media:
             form = aiohttp.FormData()
             form.add_field("chat_id", str(chat))
-            form.add_field("protect_content", "true")
             if method == "sendVideo":
                 form.add_field("supports_streaming", "true")
             form.add_field(field_name, media, filename=path.name)
             await self.request(method, None, form=form, timeout=160)
 
 
-@dataclass
-class Menu:
-    token: str
-    platform: str
+@dataclass(frozen=True)
+class Request:
+    user: int
     url: str
-    expires: float = field(default_factory=lambda: time.monotonic() + MENU_TTL)
-    message_id: int = 0
-    actions: set = field(default_factory=lambda: {"check", "cancel"})
+    choice: str
 
 
 def private_sender(message, sender):
@@ -179,21 +179,23 @@ def private_sender(message, sender):
         return None
     if (
         chat.get("type") == "private"
-        and chat.get("id") == sender.get("id")
+        and type(chat.get("id")) is int
+        and chat["id"] > 0
+        and chat["id"] == sender.get("id")
         and not sender.get("is_bot")
     ):
         return chat.get("id")
     return None
 
 
-def option_label(choice):
-    if choice == "audio":
-        return "Audio only"
-    return f"{choice}p" if int(choice) in QUALITIES else f"Original ({choice}p)"
-
-
-def button(menu, action, label):
-    return {"text": label, "callback_data": f"{menu.token}:{action}"}
+def video_link(text):
+    # Telegram shares often include a title or caption before the link.
+    for match in re.finditer(r"https://[^\s<>]+", text, re.IGNORECASE):
+        try:
+            return normalize_url(match[0].rstrip(".,!?;)]}"))[1]
+        except ValueError:
+            continue
+    return None
 
 
 async def run_worker(op, url, cwd, runtime, choice=None, on_event=None):
@@ -228,7 +230,7 @@ async def run_worker(op, url, cwd, runtime, choice=None, on_event=None):
     try:
         proc = await asyncio.shield(spawn)
         result = {}
-        async with asyncio.timeout(60 if op == "inspect" else 240):
+        async with asyncio.timeout(240):
             async for line in proc.stdout:
                 event = json.loads(line)
                 if "progress" in event or "phase" in event:
@@ -239,13 +241,14 @@ async def run_worker(op, url, cwd, runtime, choice=None, on_event=None):
             code = await proc.wait()
         if code or "error" in result:
             raise JobError(
-                result.get("error", "The media job stopped. Try a smaller format.")
+                result.get(
+                    "error", "Something went wrong. Try sending the link again."
+                ),
+                retryable=result.get("retryable") is True,
             )
         return result
     except TimeoutError:
-        raise JobError(
-            "The media request timed out. Try a shorter video or retry later."
-        ) from None
+        raise JobError("This video took too long. Try a shorter one.") from None
     finally:
         if proc is None:
             proc = await asyncio.shield(spawn)
@@ -263,8 +266,9 @@ class Bot:
         self.allowed = allowed
         self.temp_root = temp_root
         self.runtime = runtime
-        self.menus = {}
-        self.tasks = {}
+        self.pending = deque()
+        self.active = None
+        self.runner = None
         self.stopping = False
 
     def authorized_private_sender(self, message, sender):
@@ -273,7 +277,7 @@ class Bot:
             LOG.info(
                 "telegram_authorization result=denied reason=non_private_or_invalid_sender"
             )
-        elif user not in self.allowed:
+        elif self.allowed is not None and user not in self.allowed:
             LOG.info(
                 "telegram_authorization result=denied reason=sender_not_allowlisted"
             )
@@ -286,24 +290,23 @@ class Bot:
         if self.stopping:
             raise TelegramError(503)
         if "callback_query" in update:
-            await self.callback(update["callback_query"])
+            await self.old_button(update["callback_query"])
             return
         if "message" not in update:
-            LOG.info("telegram_update_ignored reason=unsupported_update")
             return
         message = update["message"]
         user = self.authorized_private_sender(message, message.get("from", {}))
         if user is None:
             return
-        if not isinstance(message.get("text"), str):
+        text = message.get("text") or message.get("caption")
+        if not isinstance(text, str):
             LOG.info("telegram_update_ignored reason=non_text_message")
-            await self.api.send(user, "Send the video as a link in a text message.")
+            await self.api.send(user, "Please send me a video link.")
             return
-        value = message["text"].strip()
-        command = re.fullmatch(
-            r"/(start|help|id)(?:@[A-Za-z0-9_]+)?(?:\s+.*)?",
-            value,
-            re.IGNORECASE | re.DOTALL,
+        command = re.match(
+            r"^/(start|help|id|quality|360|720|1080|audio)(?:@[A-Za-z0-9_]+)?(?:\s+|$)",
+            text.strip(),
+            re.IGNORECASE,
         )
         action = command[1].lower() if command else None
         if action == "id":
@@ -311,77 +314,74 @@ class Bot:
         elif action in {"start", "help"}:
             await self.api.send(
                 user,
-                "Send one YouTube, Instagram Reel, or TikTok video link. "
-                "Only submit content you own or have permission to download.",
+                "Hi! Send me a YouTube, Instagram Reel, or TikTok link. "
+                "Only send videos you own or have permission to download.",
             )
-        elif user in self.tasks:
-            await self.api.send(user, "You already have a media request running.")
+        elif action == "quality":
+            await self.api.send(
+                user,
+                "Send a link for a regular video. For a different size, type "
+                "/360 or /1080 before the link. For sound only, type /audio before the link.",
+            )
         else:
-            try:
-                platform, url = normalize_url(value)
-            except ValueError:
+            url = video_link(text)
+            if not url:
                 await self.api.send(
-                    user,
-                    "Send one HTTPS link to a YouTube video, Instagram Reel, or TikTok video.",
+                    user, "Please send a YouTube, Instagram Reel, or TikTok link."
                 )
                 return
-            menu = Menu(secrets.token_urlsafe(9), platform, url)
-            reply = await self.api.send(
-                user,
-                f"{PLATFORMS[platform][0]} link. Confirm you own this content "
-                "or have permission to download it.",
-                [
-                    [button(menu, "check", "I have permission · check formats")],
-                    [button(menu, "cancel", "Cancel")],
-                ],
+            choice = (
+                action if action in {"360", "720", "1080", "audio"} else DEFAULT_QUALITY
             )
-            menu.message_id = reply["message_id"]
-            self.menus[user] = menu
+            await self.enqueue(Request(user, url, choice))
 
-    async def callback(self, query):
-        message = query.get("message", {})
-        user = self.authorized_private_sender(message, query.get("from", {}))
-        if user is None:
+    async def old_button(self, query):
+        user = self.authorized_private_sender(
+            query.get("message"), query.get("from", {})
+        )
+        if user is None or not isinstance(query.get("id"), str):
             return
-        if not isinstance(query.get("id"), str):
-            LOG.info("telegram_update_ignored reason=invalid_callback")
-            return
-        data = query.get("data")
-        if not isinstance(data, str):
-            LOG.info("telegram_update_ignored reason=missing_callback_data")
-            return
-        menu = self.menus.get(user)
-        token, _, action = data.partition(":")
-        if (
-            not menu
-            or token != menu.token
-            or time.monotonic() >= menu.expires
-            or message.get("message_id") != menu.message_id
-            or action not in menu.actions
+        notice = "Just send me the link again."
+        try:
+            await self.api.answer(query["id"], notice)
+        except TelegramError as error:
+            if error.code != 400:
+                raise
+            await self.api.send(user, notice)
+
+    async def enqueue(self, request):
+        user = request.user
+        if (self.active and self.active.user == user) or any(
+            item.user == user for item in self.pending
         ):
-            notice = "This menu expired or the bot restarted. Send the link again."
-            try:
-                await self.api.answer(query["id"], notice)
-            except TelegramError as error:
-                if error.code != 400:
-                    raise
-                # A callback can expire before Render finishes waking up.
-                await self.api.send(user, notice)
+            await self.api.send(
+                user, "I already have a video for you. Please wait for it."
+            )
             return
-        if user in self.tasks:
-            await self.api.answer(query["id"], "Your request is already running.")
+        if len(self.pending) >= QUEUE_LIMIT:
+            await self.api.send(
+                user,
+                "There’s a line right now. Please send the link again in a few minutes.",
+            )
             return
-        if action == "cancel":
-            self.menus.pop(user)
-            await self.api.answer(query["id"], "Cancelled.")
-            await self.safe(self.api.edit(user, menu.message_id, "Cancelled."))
-            return
-        if self.tasks:
-            await self.api.answer(query["id"], "The bot is busy. Tap again shortly.")
-            return
-        # Claim the slot before the first await. Double taps cannot start two jobs.
-        self.tasks[user] = asyncio.create_task(self.job(user, menu, action))
-        await self.safe(self.api.answer(query["id"]))
+        self.pending.append(request)
+        if self.runner is None:
+            self.runner = asyncio.create_task(self.run_queue())
+        else:
+            await self.safe(
+                self.api.send(
+                    user, "You’re in line. I’ll send your video when it’s ready."
+                )
+            )
+
+    async def run_queue(self):
+        try:
+            while self.pending and not self.stopping:
+                self.active = self.pending.popleft()
+                await self.job(self.active)
+        finally:
+            self.active = None
+            self.runner = None
 
     async def safe(self, call):
         try:
@@ -389,142 +389,173 @@ class Bot:
         except TelegramError:
             return None
 
-    async def job(self, user, menu, action):
-        status = None
-        try:
-            status = (
-                await self.api.send(
-                    user,
-                    "Checking available formats…"
-                    if action == "check"
-                    else "Starting download…",
-                )
-            )["message_id"]
-            with tempfile.TemporaryDirectory(
-                prefix="job-", dir=self.temp_root
-            ) as temporary:
-                cwd = Path(temporary)
-                if action == "check":
-                    result = await run_worker("inspect", menu.url, cwd, self.runtime)
-                    await self.show_options(user, menu, status, result)
-                else:
-                    await self.deliver(user, menu, action, status, cwd)
-        except asyncio.CancelledError:
-            if status is not None:
-                try:
-                    async with asyncio.timeout(2):
-                        await self.report(
-                            user,
-                            status,
-                            "Bot restarting. Check for the file, then resend the link if needed.",
-                        )
-                except TimeoutError:
-                    pass
-            raise
-        except JobError as error:
-            await self.report(user, status, str(error))
-        except TelegramError as error:
-            if error.too_large:
-                message = "Telegram rejected the file size. Choose a lower quality or audio-only."
-            elif error.code == 0 and action != "check":
-                message = "Telegram did not confirm the upload. Check your chat before retrying."
-            elif error.code == 429:
-                message = f"Telegram asked the bot to wait. Try again in {max(1, error.retry_after)} seconds."
-            else:
-                message = "Telegram could not complete this request. Try again later."
-            await self.report(user, status, message)
-        except Exception:  # noqa: BLE001 - Keep API URLs and user data out of logs.
-            LOG.error("Media job failed unexpectedly")
-            await self.report(
-                user,
-                status,
-                "The media job failed. Try again or contact the bot owner.",
-            )
-        finally:
-            self.tasks.pop(user, None)
-
     async def report(self, user, status, message):
         if status and await self.safe(self.api.edit(user, status, message)):
             return
         await self.safe(self.api.send(user, message))
 
-    async def show_options(self, user, menu, status, result):
-        options = result["options"]
-        oversized = result["oversized"]
-        if not options:
-            message = (
-                "Every detected format exceeds Telegram’s limit."
-                if oversized
-                else "No downloadable formats were found for this video."
+    async def job(self, request):
+        user = request.user
+        status = None
+        try:
+            reply = await self.safe(
+                self.api.send(
+                    user,
+                    "Getting your video…"
+                    if request.choice != "audio"
+                    else "Getting the audio…",
+                )
             )
-            self.menus.pop(user, None)
+            status = reply["message_id"] if reply else None
+            await self.deliver(request, status)
+        except asyncio.CancelledError:
+            try:
+                async with asyncio.timeout(2):
+                    await self.report(
+                        user,
+                        status,
+                        "I had to stop. If the file didn’t arrive, send the link again.",
+                    )
+            except TimeoutError:
+                pass
+            raise
+        except JobError as error:
+            await self.report(user, status, str(error))
+        except TelegramError as error:
+            if error.too_large:
+                message = "This video is too big to send. Try a shorter video."
+            elif error.code == 0 and error.reason != "connection_not_opened":
+                message = (
+                    "Check if your video arrived. If it didn’t, send the link again."
+                )
+            else:
+                message = "I couldn’t send it. Please send the link again in a moment."
             await self.report(user, status, message)
-            return
-        rows = [[button(menu, choice, option_label(choice))] for choice in options]
-        rows.append([button(menu, "cancel", "Cancel")])
-        message = "Choose a format."
-        if oversized:
-            message += (
-                " Too large for Telegram: "
-                + ", ".join(map(option_label, oversized))
-                + "."
+        except Exception:  # noqa: BLE001 - Keep API URLs and user data out of logs.
+            LOG.error("Media job failed unexpectedly")
+            await self.report(
+                user, status, "Something went wrong. Please send the link again."
             )
-        reply = await self.api.send(user, message, rows)
-        menu.actions = {*options, "cancel"}
-        menu.message_id = reply["message_id"]
-        menu.expires = time.monotonic() + MENU_TTL
-        await self.safe(self.api.edit(user, status, "Formats checked."))
 
-    async def deliver(self, user, menu, choice, status, cwd):
-        progress = "Downloading…"
+    async def upload_with_retry(self, user, path, choice):
+        try:
+            await self.api.upload(user, path, choice)
+        except TelegramError as error:
+            if error.code == 429 and error.retry_after <= 20:
+                await asyncio.sleep(max(error.retry_after, 1))
+            elif error.reason == "connection_not_opened":
+                await asyncio.sleep(1)
+            else:
+                # If a request timed out during upload, a retry could send a second copy.
+                raise
+            await self.api.upload(user, path, choice)
+
+    async def deliver(self, request, status):
+        user, choice = request.user, request.choice
+        retried = lowered = False
+        while True:
+            with tempfile.TemporaryDirectory(
+                prefix="job-", dir=self.temp_root
+            ) as temporary:
+                cwd = Path(temporary)
+                try:
+                    result = await self.download(request, choice, cwd, status)
+                except JobError as error:
+                    if not error.retryable or retried:
+                        raise
+                    retried = True
+                    if status:
+                        await self.safe(self.api.edit(user, status, "Trying again…"))
+                    await asyncio.sleep(2)
+                    continue
+                name = result.get("file")
+                allowed_names = (
+                    {"media.mp3", "media.m4a"} if choice == "audio" else {"media.mp4"}
+                )
+                if name not in allowed_names:
+                    raise JobError(
+                        "I couldn’t get that file. Please send the link again."
+                    )
+                path = cwd / name
+                if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+                    raise JobError(
+                        "I couldn’t get that file. Please send the link again."
+                    )
+                try:
+                    if path.stat().st_size > UPLOAD_LIMIT:
+                        raise TelegramError(413, too_large=True)
+                    if status:
+                        await self.safe(self.api.edit(user, status, "Sending it now…"))
+                    await self.upload_with_retry(user, path, choice)
+                except TelegramError as error:
+                    height = result.get("height", 0)
+                    if (
+                        not error.too_large
+                        or choice == "audio"
+                        or lowered
+                        or height <= 144
+                    ):
+                        raise
+                    lowered = True
+                    choice = str(min(height - 1, 480 if height > 480 else 360))
+                    if status:
+                        await self.safe(
+                            self.api.edit(user, status, "Trying a smaller video…")
+                        )
+                    continue
+            if status:
+                await self.safe(self.api.edit(user, status, "Here you go!"))
+            return
+
+    async def download(self, request, choice, cwd, status):
+        progress = "Getting your video…" if choice != "audio" else "Getting the audio…"
 
         def on_event(event):
             nonlocal progress
             if "phase" in event:
-                progress = event["phase"]
-            elif event["progress"] is None:
-                progress = f"Downloading… {event['bytes'] / 1_000_000:.1f} MB received."
-            else:
-                progress = f"Downloading… {event['progress']}% of the current stream."
+                progress = "Getting it ready…"
+            elif event["progress"] is not None:
+                progress = f"Downloading… {event['progress']}%"
 
         async def publish_progress():
-            previous = ""
+            previous = progress
             while True:
                 await asyncio.sleep(PROGRESS_INTERVAL)
                 if progress != previous:
                     previous = progress
-                    await self.safe(self.api.edit(user, status, progress))
+                    await self.safe(self.api.edit(request.user, status, progress))
 
-        publisher = asyncio.create_task(publish_progress())
+        publisher = asyncio.create_task(publish_progress()) if status else None
         try:
-            result = await run_worker(
-                "download", menu.url, cwd, self.runtime, choice, on_event
+            return await run_worker(
+                "download", request.url, cwd, self.runtime, choice, on_event
             )
         finally:
-            publisher.cancel()
-            await asyncio.gather(publisher, return_exceptions=True)
-        name = result["file"]
-        if not re.fullmatch(r"media\.[a-zA-Z0-9]{1,12}", name):
-            raise JobError("The output file was invalid.")
-        path = cwd / name
-        if (
-            path.is_symlink()
-            or not path.is_file()
-            or not 0 < path.stat().st_size <= UPLOAD_LIMIT
-        ):
-            raise JobError(
-                "This file exceeds Telegram’s limit or is empty. Choose another format."
-            )
-        await self.safe(self.api.edit(user, status, "Uploading to Telegram…"))
-        await self.api.upload(
-            user, path, "document" if result.get("container") == "document" else choice
-        )
-        self.menus.pop(user, None)
-        await self.safe(self.api.edit(user, status, "Done."))
+            if publisher:
+                publisher.cancel()
+                await asyncio.gather(publisher, return_exceptions=True)
 
     async def stop(self):
         self.stopping = True
-        pending = list(self.tasks.values())
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        waiting = tuple(self.pending)
+        self.pending.clear()
+        active = self.runner
+        if active:
+            active.cancel()
+            await asyncio.gather(active, return_exceptions=True)
+        if waiting:
+            try:
+                async with asyncio.timeout(2):
+                    await asyncio.gather(
+                        *(
+                            self.safe(
+                                self.api.send(
+                                    item.user,
+                                    "I had to stop. Please send your link again.",
+                                )
+                            )
+                            for item in waiting
+                        )
+                    )
+            except TimeoutError:
+                pass

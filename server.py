@@ -31,7 +31,7 @@ class Config:
     token: str = field(repr=False)
     webhook_secret: str = field(repr=False)
     webhook_url: str
-    user_id: int
+    allowed_ids: frozenset[int] | None
     port: int
     temp_root: Path
     revision: str = ""
@@ -54,11 +54,18 @@ class Config:
             raise ValueError(
                 "RENDER_EXTERNAL_URL must be this service's HTTPS onrender.com origin."
             )
-        raw_id = os.environ.get("TELEGRAM_ALLOWED_IDS", "")
-        if not re.fullmatch(r"[1-9][0-9]{0,15}", raw_id):
-            raise ValueError(
-                "Set TELEGRAM_ALLOWED_IDS to one numeric Telegram user ID."
-            )
+        raw_allowlist = os.environ.get("TELEGRAM_ALLOWED_IDS", "").strip()
+        if raw_allowlist == "*":
+            allowed_ids = None
+        else:
+            items = [item.strip() for item in raw_allowlist.split(",")]
+            if len(items) > 32 or not all(
+                re.fullmatch(r"[1-9][0-9]{0,15}", item) for item in items
+            ):
+                raise ValueError(
+                    "Set TELEGRAM_ALLOWED_IDS to approved numeric IDs or * to allow any private chat."
+                )
+            allowed_ids = frozenset(map(int, items))
         port = os.environ.get("PORT", "10000")
         if not port.isdecimal() or not 1 <= int(port) <= 65535:
             raise ValueError("PORT must be a valid TCP port.")
@@ -67,7 +74,7 @@ class Config:
             token,
             secret,
             origin.rstrip("/") + WEBHOOK_PATH,
-            int(raw_id),
+            allowed_ids,
             int(port),
             Path("/tmp/clipfetch-media"),
             revision[:12] if re.fullmatch(r"[0-9a-f]{40}", revision) else "",
@@ -243,7 +250,7 @@ def create_app(config, *, api_factory=Telegram, register=True):
         prepare_temp(config.temp_root)
         async with aiohttp.ClientSession(trust_env=False) as session:
             api = api_factory(session, config.token)
-            service = Bot(api, {config.user_id}, temp_root=config.temp_root)
+            service = Bot(api, config.allowed_ids, temp_root=config.temp_root)
             registration = (
                 asyncio.create_task(configure_webhook(api, config, status))
                 if register

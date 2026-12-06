@@ -17,7 +17,14 @@ from yt_dlp import YoutubeDL
 
 import bot
 import worker
-from media import PLATFORMS, UPLOAD_LIMIT, choices, normalize_url, reject_media
+from media import (
+    PLATFORMS,
+    UPLOAD_LIMIT,
+    audio_plan,
+    normalize_url,
+    reject_media,
+    video_plans,
+)
 
 YOUTUBE = "https://www.youtube.com/watch?v=abcdefghijk"
 
@@ -107,42 +114,58 @@ class MediaTests(unittest.TestCase):
                     self.assertNotIn("Generic", dl._ies)
 
     def test_formats_portrait_and_size(self):
-        options, oversized = choices(
-            {
-                "formats": [
-                    video("18", 640, 360),
-                    video("22", 720, 1280),
-                    video(
-                        "137", 1920, 1080, acodec="none", filesize=46_000_000, tbr=5000
-                    ),
-                    video(
-                        "smaller",
-                        1920,
-                        1080,
-                        acodec="none",
-                        filesize=4_000_000,
-                        tbr=1500,
-                    ),
-                    audio("140", filesize=2_000_000),
-                    video("other", 1840, 3200, filesize=50_000_000),
-                    video("drm", 1920, 1080, has_drm=True, tbr=8000),
-                    video("bad+id", 1920, 1080, tbr=9000),
-                ]
-            }
+        info = {
+            "formats": [
+                video("18", 640, 360),
+                video("22", 720, 1280),
+                video("137", 1920, 1080, acodec="none", filesize=46_000_000, tbr=5000),
+                video(
+                    "smaller",
+                    1920,
+                    1080,
+                    acodec="none",
+                    filesize=4_000_000,
+                    tbr=1500,
+                ),
+                audio("140", filesize=2_000_000),
+                video("other", 1840, 3200, filesize=50_000_000),
+                video("drm", 1920, 1080, has_drm=True, tbr=8000),
+                video("bad+id", 1920, 1080, tbr=9000),
+            ]
+        }
+        copies = {
+            plan["height"]: plan["ids"]
+            for plan in video_plans(info, 1080)
+            if not plan.get("convert")
+        }
+        self.assertEqual(copies, {360: ["18"], 720: ["22"], 1080: ["smaller", "140"]})
+        self.assertEqual(audio_plan(info)["container"], "m4a")
+
+    def test_auto_720_and_automatic_quality_fallback(self):
+        formats = {
+            "formats": [
+                video("hd", 720, 1280, filesize=2_000_000),
+                video("mid", 960, 540, filesize=1_000_000),
+                video("low", 640, 360, filesize=500_000),
+                video("high", 1920, 1080, filesize=4_000_000),
+                video("big", 720, 1280, filesize=60_000_000, tbr=8000),
+            ]
+        }
+        plans = video_plans(formats, 720)
+        self.assertEqual(
+            [p["height"] for p in plans if not p.get("convert")], [720, 540, 360]
         )
-        self.assertEqual(options["360"]["ids"], ["18"])
-        self.assertEqual(options["720"]["ids"], ["22"])
-        self.assertEqual(options["1080"]["ids"], ["smaller", "140"])
-        self.assertEqual(options["audio"]["container"], "m4a")
-        self.assertEqual(oversized, ["1840"])
+        self.assertEqual(plans[0]["ids"], ["hd"])
+        self.assertEqual(
+            video_plans({"formats": formats["formats"][1:]}, 720)[0]["height"], 540
+        )
 
     def test_original_and_live_checks(self):
         self.assertEqual(
-            set(choices({"formats": [video("a1", 540, 960)]})[0]), {"540", "audio"}
+            video_plans({"formats": [video("a1", 540, 960)]}, 720)[0]["height"], 540
         )
-        self.assertEqual(
-            choices({"formats": [video("22", 1280, 720, filesize=UPLOAD_LIMIT + 1)]}),
-            ({}, ["720", "audio"]),
+        self.assertIsNone(
+            audio_plan({"formats": [video("22", 1280, 720, filesize=UPLOAD_LIMIT + 1)]})
         )
         for info in [
             {"live_status": "is_live"},
@@ -291,9 +314,12 @@ class ActualMediaTests(unittest.TestCase):
                     patch.object(YoutubeDL, "extract_info", fixture),
                     YoutubeDL(config) as dl,
                 ):
-                    worker.download(
-                        dl, YOUTUBE, "audio" if choice == "audio-mp3" else choice
-                    )
+                    if choice.isdecimal():
+                        output = Path(job) / "media.mp4"
+                        worker.download_video(dl, YOUTUBE, int(choice), output)
+                        paths.append(str(output))
+                    else:
+                        worker.download_audio(dl, YOUTUBE)
                 self.assertEqual(paths, [job + "/media." + extension])
                 ffprobe = subprocess.check_output(
                     ["ffprobe", "-v", "error", "-of", "json", "-show_streams", paths[0]]
@@ -308,6 +334,42 @@ class ActualMediaTests(unittest.TestCase):
                         1080,
                     )
                 self.assertEqual(len(list(Path(job).iterdir())), 1)
+
+    def test_real_video_fallback_transcodes_to_720_mp4(self):
+        def extract(_dl, _url, download):
+            self.assertFalse(download)
+            base = f"https://127.0.0.1:{self.server.server_port}"
+            return {
+                "id": "fixture",
+                "title": "High-resolution fixture",
+                "duration": 2,
+                "formats": [
+                    video("137", 1920, 1080, acodec="none", url=f"{base}/v.mp4"),
+                    audio("140", url=f"{base}/a.m4a"),
+                ],
+            }
+
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "media.mp4"
+            config = worker.configure("node")
+            config.update(logger=worker.QuietLogger(), nocheckcertificate=True)
+            with (
+                patch.object(YoutubeDL, "extract_info", extract),
+                YoutubeDL(config) as dl,
+            ):
+                self.assertEqual(worker.download_video(dl, YOUTUBE, 720, output), 720)
+            data = subprocess.check_output(
+                ["ffprobe", "-v", "error", "-of", "json", "-show_streams", str(output)]
+            )
+            streams = json.loads(data)["streams"]
+            self.assertEqual({item["codec_name"] for item in streams}, {"h264", "aac"})
+            self.assertEqual(
+                next(
+                    item["height"] for item in streams if item["codec_type"] == "video"
+                ),
+                720,
+            )
+            self.assertEqual(list(Path(folder).iterdir()), [output])
 
 
 def message(user, content, chat_type="private"):
@@ -340,77 +402,100 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.api.send.return_value = {"message_id": 45}
         self.app = bot.Bot(self.api, {123, 456}, "node")
 
-    async def test_access_consent_replay_concurrency_and_cleanup(self):
-        await self.app.handle(message(999, YOUTUBE))
-        await self.app.handle(message(123, YOUTUBE, "group"))
-        self.api.send.assert_not_called()
-        await self.app.handle(message(123, YOUTUBE))
-        await self.app.handle(message(456, YOUTUBE))
-        menu = self.app.menus[123]
-        other = self.app.menus[456]
+    async def test_link_downloads_at_720_and_queues_other_users_in_order(self):
         gate = asyncio.Event()
+        started = asyncio.Event()
         directories = []
 
-        async def worker_stub(op, url, cwd, runtime, choice=None, on_event=None):
-            self.assertEqual(url, YOUTUBE)
+        async def worker_stub(op, url, cwd, runtime, choice, on_event):
+            self.assertEqual((op, url, choice), ("download", YOUTUBE, "720"))
             directories.append(cwd)
-            if op == "inspect":
-                await gate.wait()
-                return {"options": ["360", "720", "audio"], "oversized": ["1080"]}
+            started.set()
+            await gate.wait()
             (cwd / "media.mp4").write_bytes(b"test")
-            on_event({"progress": 33, "bytes": 4})
-            await asyncio.sleep(0.06)
-            return {"file": "media.mp4"}
+            return {"file": "media.mp4", "height": 720}
 
-        with (
-            patch.object(bot, "run_worker", side_effect=worker_stub) as run,
-            patch.object(bot, "PROGRESS_INTERVAL", 0.01),
-        ):
-            await self.app.handle(callback(123, menu, "360"))
-            await self.app.handle(callback(123, menu, "check", message_id=99))
-            await self.app.handle(callback(456, menu, "check"))
-            run.assert_not_called()
-            await self.app.handle(callback(123, menu, "check"))
-            await self.app.handle(callback(123, menu, "check"))
-            await self.app.handle(callback(456, other, "check"))
-            self.assertEqual(len(self.app.tasks), 1)
-            self.api.answer.assert_any_await(
-                "query", "The bot is busy. Tap again shortly."
+        with patch.object(bot, "run_worker", side_effect=worker_stub) as run:
+            await self.app.handle(message(999, YOUTUBE))
+            await self.app.handle(message(123, YOUTUBE, "group"))
+            self.api.send.assert_not_called()
+            await self.app.handle(message(123, "Here is a video: " + YOUTUBE + "."))
+            await asyncio.wait_for(started.wait(), 2)
+            await self.app.handle(message(456, YOUTUBE))
+            await self.app.handle(message(456, YOUTUBE))
+            self.assertEqual(run.await_count, 1)
+            self.assertEqual(len(self.app.pending), 1)
+            self.api.answer.assert_not_awaited()
+            self.api.send.assert_any_await(
+                456, "You’re in line. I’ll send your video when it’s ready."
             )
             gate.set()
-            await self.app.tasks[123]
-            self.assertEqual(run.await_count, 1)
-            self.assertIn("1080p", self.api.send.call_args.args[1])
-            await self.app.handle(callback(123, menu, "720"))
-            await self.app.tasks[123]
-            self.api.upload.assert_awaited_once()
-            self.api.edit.assert_any_await(
-                123, 45, "Downloading… 33% of the current stream."
+            await self.app.runner
+            self.assertEqual(
+                [call.args[0] for call in self.api.upload.await_args_list], [123, 456]
             )
             self.assertTrue(all(not path.exists() for path in directories))
-            await self.app.handle(callback(123, menu, "720"))
-            self.assertFalse(self.app.tasks)
 
-    async def test_too_large_output_never_uploads_and_is_deleted(self):
-        await self.app.handle(message(123, YOUTUBE))
-        menu = self.app.menus[123]
-        menu.actions = {"720"}
-        located = []
+    async def test_smaller_retry_after_telegram_rejects_size(self):
+        choices = []
+        locations = []
 
+        async def worker_stub(op, url, cwd, runtime, choice, on_event):
+            choices.append(choice)
+            path = cwd / "media.mp4"
+            path.write_bytes(b"fixture")
+            locations.append(path)
+            return {"file": path.name, "height": int(choice)}
+
+        self.api.upload.side_effect = [bot.TelegramError(413, too_large=True), None]
+        with patch.object(bot, "run_worker", side_effect=worker_stub):
+            await self.app.handle(message(123, YOUTUBE))
+            await self.app.runner
+        self.assertEqual(choices, ["720", "480"])
+        self.assertEqual(self.api.upload.await_count, 2)
+        self.assertTrue(all(not path.exists() for path in locations))
+
+    async def test_too_large_local_files_never_upload(self):
         async def oversize(op, url, cwd, runtime, choice, on_event):
             output = cwd / "media.mp4"
             with output.open("wb") as handle:
                 handle.truncate(UPLOAD_LIMIT + 1)
-            located.append(output)
-            return {"file": output.name}
+            return {"file": output.name, "height": int(choice)}
 
         with patch.object(bot, "run_worker", side_effect=oversize):
-            await self.app.handle(callback(123, menu, "720"))
-            await self.app.tasks[123]
-        self.api.upload.assert_not_called()
-        self.assertIn("exceeds", self.api.edit.call_args.args[-1])
-        self.assertFalse(located[0].exists())
-        self.assertIn(123, self.app.menus)
+            await self.app.handle(message(123, YOUTUBE))
+            await self.app.runner
+        self.api.upload.assert_not_awaited()
+        self.assertIn("Try a shorter video", self.api.edit.call_args.args[-1])
+
+    async def test_advanced_audio_and_retryable_download(self):
+        attempts = []
+
+        async def worker_stub(op, url, cwd, runtime, choice, on_event):
+            attempts.append((choice, cwd))
+            if len(attempts) == 1:
+                raise bot.JobError("Connection failed", retryable=True)
+            (cwd / "media.m4a").write_bytes(b"audio")
+            return {"file": "media.m4a"}
+
+        with patch.object(bot, "run_worker", side_effect=worker_stub):
+            await self.app.handle(message(123, "/audio " + YOUTUBE))
+            await self.app.runner
+        self.assertEqual([choice for choice, _ in attempts], ["audio", "audio"])
+        self.assertTrue(all(not cwd.exists() for _, cwd in attempts))
+        self.assertEqual(self.api.upload.call_args.args[2], "audio")
+
+    async def test_ambiguous_upload_is_never_repeated(self):
+        async def worker_stub(op, url, cwd, runtime, choice, on_event):
+            (cwd / "media.mp4").write_bytes(b"fixture")
+            return {"file": "media.mp4", "height": 720}
+
+        self.api.upload.side_effect = bot.TelegramError(0, reason="timeout")
+        with patch.object(bot, "run_worker", side_effect=worker_stub):
+            await self.app.handle(message(123, YOUTUBE))
+            await self.app.runner
+        self.api.upload.assert_awaited_once()
+        self.assertIn("Check if your video arrived", self.api.edit.call_args.args[-1])
 
     async def test_cancelled_worker_kills_process_group_and_hides_secret(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -426,7 +511,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "test-secret"}),
             ):
                 task = asyncio.create_task(
-                    bot.run_worker("inspect", YOUTUBE, cwd, "node")
+                    bot.run_worker("download", YOUTUBE, cwd, "node", "720")
                 )
                 async with asyncio.timeout(5):
                     while not (cwd / "pid").exists():
@@ -458,7 +543,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
         runner = web.AppRunner(web.Application())
         runner.app.router.add_post("/sendAudio", accept)
-        runner.app.router.add_post("/sendVideo", reject)
+        runner.app.router.add_post("/sendVideo", accept)
+        runner.app.router.add_post("/rejected/sendVideo", reject)
         await runner.setup()
         self.addAsyncCleanup(runner.cleanup)
         site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -473,9 +559,13 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                     handle.truncate(46_000_000)
                 await api.upload(123, audio_file, "audio")
                 self.assertIn(("audio", "media.m4a", 46_000_000), received)
-                self.assertIn(("protect_content", None, b"true"), received)
+                self.assertFalse(any(part[0] == "protect_content" for part in received))
                 video_file = Path(directory) / "media.mp4"
                 video_file.write_bytes(b"synthetic-video")
+                await api.upload(123, video_file, "720")
+                self.assertIn(("video", "media.mp4", len(b"synthetic-video")), received)
+                self.assertFalse(any(part[0] == "protect_content" for part in received))
+                api.base = f"http://127.0.0.1:{port}/rejected/"
                 with self.assertRaises(bot.TelegramError) as failure:
                     await api.upload(123, video_file, "720")
                 self.assertTrue(failure.exception.too_large)

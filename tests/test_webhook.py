@@ -30,7 +30,7 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
             FAKE_TOKEN,
             SECRET,
             "https://clipfetch.onrender.com" + WEBHOOK_PATH,
-            TELEGRAM_ID,
+            frozenset({TELEGRAM_ID}),
             10001,
             self.root,
             "abcdef012345",
@@ -135,7 +135,7 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await self.post(client, message(TELEGRAM_ID, "/start launch")), 200
         )
-        self.assertIn("Send one YouTube", self.api.send.call_args.args[1])
+        self.assertIn("Send me a YouTube", self.api.send.call_args.args[1])
         self.assertEqual(
             await self.post(client, message(TELEGRAM_ID, "/id@ExampleBot"), 11), 200
         )
@@ -168,7 +168,7 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertNotIn(private, output)
         self.api.send.assert_awaited_once_with(
-            TELEGRAM_ID, "Send the video as a link in a text message."
+            TELEGRAM_ID, "Please send me a video link."
         )
 
     async def test_api_error_logs_are_sanitized_and_invalid_success_is_retryable(self):
@@ -235,16 +235,11 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         (old / "leftover.part").write_bytes(b"incomplete")
         client = await self.start()
         self.assertFalse(old.exists())
-        self.assertEqual(await self.post(client, message(TELEGRAM_ID, YOUTUBE)), 200)
-        data = self.api.send.call_args.args[2][0][0]["callback_data"]
-        menu = type(
-            "FixtureMenu", (), {"message_id": 45, "token": data.partition(":")[0]}
-        )
-        update = callback(TELEGRAM_ID, menu, "check")
+        update = message(TELEGRAM_ID, YOUTUBE)
         started = asyncio.Event()
         directories = []
 
-        async def stalled_worker(_op, _url, cwd, _runtime):
+        async def stalled_worker(_op, _url, cwd, _runtime, _choice, _progress):
             directories.append(cwd)
             (cwd / "media.part").write_bytes(b"test")
             started.set()
@@ -257,10 +252,7 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
             worker.assert_awaited_once()
             await client.close()
         self.assertTrue(all(not item.exists() for item in directories))
-        self.assertIn("restarting", self.api.edit.call_args.args[-1].lower())
-        restarted = await self.start()
-        self.assertEqual(await self.post(restarted, update, 11), 200)
-        self.assertIn("restarted", self.api.answer.call_args.args[-1])
+        self.assertIn("I had to stop", self.api.edit.call_args.args[-1])
 
     async def test_cold_callback_falls_back_to_chat_if_callback_expired(self):
         client = await self.start()
@@ -270,7 +262,7 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.post(client, update), 200)
         self.assertEqual(await self.post(client, update), 200)
         self.api.send.assert_awaited_once()
-        self.assertIn("Send the link again", self.api.send.call_args.args[-1])
+        self.assertIn("send me the link again", self.api.send.call_args.args[-1])
 
     def test_environment_port_and_base64_seed(self):
         with patch.dict(
@@ -286,7 +278,15 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         ):
             config = Config.from_environment()
             self.assertEqual(config.port, 12345)
-            self.assertEqual(config.user_id, TELEGRAM_ID)
+            self.assertEqual(config.allowed_ids, {TELEGRAM_ID})
+            with patch.dict(
+                os.environ, {"TELEGRAM_ALLOWED_IDS": f"{TELEGRAM_ID}, 456"}
+            ):
+                self.assertEqual(
+                    Config.from_environment().allowed_ids, {TELEGRAM_ID, 456}
+                )
+            with patch.dict(os.environ, {"TELEGRAM_ALLOWED_IDS": "*"}):
+                self.assertIsNone(Config.from_environment().allowed_ids)
             self.assertRegex(config.webhook_secret, r"^[0-9a-f]{64}$")
             self.assertNotIn(FAKE_TOKEN, repr(config))
             self.assertNotIn(config.webhook_secret, repr(config))

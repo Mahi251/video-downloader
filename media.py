@@ -5,7 +5,6 @@ from urllib.parse import parse_qs, urlsplit
 
 UPLOAD_LIMIT = 47_000_000
 FILE_LIMIT = 49_000_000
-QUALITIES = (360, 720, 1080)
 PLATFORMS = {
     "youtube": ("YouTube", ["youtube"]),
     "instagram": ("Instagram Reels", ["instagram"]),
@@ -94,7 +93,7 @@ def avc(fmt):
     return (fmt.get("vcodec") or "").startswith(("avc", "h264"))
 
 
-def choices(info):
+def media_formats(info):
     formats = [
         fmt
         for fmt in info.get("formats", [])
@@ -111,71 +110,94 @@ def choices(info):
         if fmt.get("vcodec") == "none" and fmt.get("acodec") not in {None, "none"}
     ]
     videos = [fmt for fmt in formats if fmt.get("vcodec") != "none" and resolution(fmt)]
-    result, oversized = {}, []
-    for quality in (*QUALITIES, max((resolution(fmt) for fmt in videos), default=0)):
-        if not quality or str(quality) in result or str(quality) in oversized:
-            continue
-        candidates = []
-        for video in videos:
-            if resolution(video) != quality:
-                continue
-            if video.get("acodec") == "none" and audios:
-                streams = [(video, audio) for audio in audios]
-            else:
-                streams = [(video,)]
-            for pair in streams:
-                audio = pair[-1]
-                mp4 = (
-                    video.get("ext") == "mp4"
-                    and (avc(video) or not video.get("vcodec"))
-                    and (aac(audio) or (len(pair) == 1 and not video.get("acodec")))
-                )
-                candidates.append(
-                    (
-                        pair,
-                        "mp4" if mp4 else "mkv" if len(pair) == 2 else "document",
-                    )
-                )
-        if not candidates:
-            continue
-        fitting = [
-            candidate
-            for candidate in candidates
-            if (file_size(candidate[0]) or 0)
-            + (100_000 if len(candidate[0]) == 2 else 0)
-            <= UPLOAD_LIMIT
-        ]
-        if not fitting:
-            oversized.append(str(quality))
-            continue
-        pair, container = max(
-            fitting,
-            key=lambda item: (
-                item[1] == "mp4",
-                item[0][-1].get("acodec") != "none",
-                number(item[0][0].get("tbr")),
-                number(item[0][-1].get("abr")),
-            ),
-        )
-        result[str(quality)] = {
-            "ids": [fmt["format_id"] for fmt in pair],
-            "container": container,
-        }
-    # Prefer native M4A to avoid transcoding. Extract MP3 for other audio streams.
-    sources = audios + [fmt for fmt in videos if fmt.get("acodec") != "none"]
-    if sources:
-        fitting = [fmt for fmt in sources if (file_size((fmt,)) or 0) <= UPLOAD_LIMIT]
-        if fitting:
-            fmt = max(
-                fitting,
-                key=lambda item: (
-                    item in audios and item.get("ext") == "m4a",
-                    item in audios,
-                    number(item.get("abr")),
-                ),
+    return videos, audios
+
+
+def video_candidates(video, audios):
+    streams = (
+        [(video, audio) for audio in audios]
+        if video.get("acodec") == "none" and audios
+        else [(video,)]
+    )
+    for pair in streams:
+        audio = pair[-1]
+        compatible = (
+            video.get("ext") == "mp4"
+            and (avc(video) or not video.get("vcodec"))
+            and (
+                aac(audio) or (len(pair) == 1 and video.get("acodec") in {None, "none"})
             )
-            container = "m4a" if fmt in audios and fmt.get("ext") == "m4a" else "mp3"
-            result["audio"] = {"ids": [fmt["format_id"]], "container": container}
-        else:
-            oversized.append("audio")
-    return result, oversized
+        )
+        yield pair, "mp4" if compatible else "mkv" if len(pair) == 2 else "document"
+
+
+def stream_size(pair):
+    return (file_size(pair) or 0) + (100_000 if len(pair) == 2 else 0)
+
+
+def plan_for(pair, container):
+    return {"ids": [fmt["format_id"] for fmt in pair], "container": container}
+
+
+def video_plans(info, ceiling):
+    """Prefer playable MP4 copies at or below the target, then one local conversion."""
+    videos, audios = media_formats(info)
+    copies = {}
+    convert = None
+    for video in videos:
+        quality = resolution(video)
+        for pair, container in video_candidates(video, audios):
+            size = stream_size(pair)
+            has_audio = pair[-1].get("acodec") != "none"
+            rate = number(video.get("tbr"))
+            if size <= UPLOAD_LIMIT and quality <= ceiling and container == "mp4":
+                rank = (has_audio, rate, number(pair[-1].get("abr")))
+                previous = copies.get(quality)
+                if previous is None or rank > previous[0]:
+                    copies[quality] = (
+                        rank,
+                        {**plan_for(pair, container), "height": quality},
+                    )
+            if size <= FILE_LIMIT:
+                rank = (
+                    has_audio,
+                    quality <= ceiling,
+                    -abs(quality - ceiling),
+                    container == "mp4",
+                    -size,
+                )
+                if convert is None or rank > convert[0]:
+                    convert = (
+                        rank,
+                        {
+                            **plan_for(pair, container),
+                            "height": min(quality, ceiling),
+                            "convert": True,
+                        },
+                    )
+
+    qualities = sorted(copies, reverse=True)
+    if len(qualities) > 4:
+        qualities = [*qualities[:3], qualities[-1]]
+    plans = [copies[quality][1] for quality in qualities]
+    if convert:
+        plans.append(convert[1])
+    return plans
+
+
+def audio_plan(info):
+    videos, audios = media_formats(info)
+    sources = audios + [fmt for fmt in videos if fmt.get("acodec") != "none"]
+    fitting = [fmt for fmt in sources if (file_size((fmt,)) or 0) <= UPLOAD_LIMIT]
+    if not fitting:
+        return None
+    fmt = max(
+        fitting,
+        key=lambda item: (
+            item in audios and item.get("ext") == "m4a",
+            item in audios,
+            number(item.get("abr")),
+        ),
+    )
+    container = "m4a" if fmt in audios and fmt.get("ext") == "m4a" else "mp3"
+    return plan_for((fmt,), container)

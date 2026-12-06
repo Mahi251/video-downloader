@@ -1,8 +1,9 @@
 *
 !Dockerfile
 !requirements.txt
-!bot.py
+!constraints.txt
 !media.py
 !worker.py
 !server.py
-!constraints.txt
+!static/
+!static/**

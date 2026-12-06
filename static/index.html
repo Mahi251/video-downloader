@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7f5ef">
+  <meta name="description" content="Download an Instagram Reel, TikTok, or YouTube video from a link.">
+  <title>ClipFetch · Video downloader</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="header">
+    <a class="brand" href="/" aria-label="ClipFetch home">
+      <span class="mark" aria-hidden="true">↓</span><span>ClipFetch</span>
+    </a>
+  </header>
+  <main>
+    <section class="intro" aria-labelledby="headline">
+      <p class="platforms">Instagram <span aria-hidden="true">·</span> TikTok <span aria-hidden="true">·</span> YouTube</p>
+      <h1 id="headline">Download a video.</h1>
+      <p class="description">Paste a video link below. Your file will download when it’s ready.</p>
+    </section>
+    <section class="card" aria-label="Video download">
+      <form id="download-form">
+        <label for="video-url">Video link</label>
+        <div class="input-row">
+          <input id="video-url" name="url" type="url" inputmode="url" placeholder="https://…" required maxlength="2048" autocapitalize="off" spellcheck="false">
+          <button type="submit" id="download-button">Download <span aria-hidden="true">↓</span></button>
+        </div>
+      </form>
+      <noscript><p>Turn on JavaScript in your browser to download videos.</p></noscript>
+      <div id="status-panel" class="status-panel" hidden>
+        <p id="status" role="status" aria-live="polite"></p>
+        <progress id="progress" max="100" aria-label="Download progress" hidden></progress>
+        <a id="file-link" class="file-link" download hidden>Save video</a>
+      </div>
+    </section>
+    <p class="permission">Download only videos you own or have permission to save.</p>
+  </main>
+</body>
+</html>

@@ -3,8 +3,8 @@
 import re
 from urllib.parse import parse_qs, urlsplit
 
-UPLOAD_LIMIT = 47_000_000
-FILE_LIMIT = 49_000_000
+FILE_LIMIT = 150_000_000
+DURATION_LIMIT = 1200
 PLATFORMS = {
     "youtube": ("YouTube", ["youtube"]),
     "instagram": ("Instagram Reels", ["instagram"]),
@@ -67,7 +67,7 @@ def reject_media(info):
         "subscriber_only",
         "needs_auth",
     }:
-        return "This video requires access that the bot cannot use."
+        return "This video needs a login or is private. Try a public link."
     return None
 
 
@@ -93,111 +93,134 @@ def avc(fmt):
     return (fmt.get("vcodec") or "").startswith(("avc", "h264"))
 
 
-def media_formats(info):
-    formats = [
-        fmt
-        for fmt in info.get("formats", [])
-        if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", fmt.get("format_id") or "")
-        and fmt.get("format_id")
-        not in {"best", "worst", "all", "mergeall", "b", "w", "bv", "ba", "wv", "wa"}
-        and not fmt.get("has_drm")
-        and fmt.get("protocol") in {"https", "http_dash_segments", "m3u8_native"}
-        and (fmt.get("url") or "").startswith("https://")
+EGRESS_DOMAINS = {
+    "instagram": (
+        "instagram.com",
+        "cdninstagram.com",
+        "fbcdn.net",
+        "facebook.com",
+        "fbsbx.com",
+    ),
+    "tiktok": (
+        "tiktok.com",
+        "tiktokv.com",
+        "tiktokcdn.com",
+        "tiktokcdn-us.com",
+        "tiktokv.us",
+        "byteoversea.com",
+        "ibytedtos.com",
+        "muscdn.com",
+        "tiktokcdn-eu.com",
+        "ttwstatic.com",
+    ),
+    "youtube": (
+        "youtube.com",
+        "youtu.be",
+        "googlevideo.com",
+        "ytimg.com",
+        "youtubei.googleapis.com",
+        "youtube-nocookie.com",
+        "jnn-pa.googleapis.com",
+    ),
+}
+
+
+def allowed_host(platform, hostname):
+    host = hostname.lower().rstrip(".")
+    return any(
+        host == domain or host.endswith("." + domain)
+        for domain in EGRESS_DOMAINS[platform]
+    )
+
+
+def allowed_media_url(platform, url):
+    try:
+        parsed = urlsplit(url)
+        return (
+            parsed.scheme == "https"
+            and parsed.hostname is not None
+            and parsed.netloc.lower() in {parsed.hostname, f"{parsed.hostname}:443"}
+            and allowed_host(platform, parsed.hostname)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def source_size(pair):
+    sizes = [
+        number(fmt.get("filesize")) or number(fmt.get("filesize_approx"))
+        for fmt in pair
     ]
+    return sum(sizes) if all(sizes) else None
+
+
+def download_plans(info, platform):
+    # Only use native HTTPS/DASH where the worker can police every network connection.
+    allowed_formats = []
+    for fmt in info.get("formats") or []:
+        if not isinstance(fmt, dict):
+            continue
+        if (
+            fmt.get("protocol") not in {"https", "http_dash_segments"}
+            or fmt.get("has_drm")
+            or not allowed_media_url(platform, fmt.get("url"))
+            or fmt.get("ext") not in {"mp4", "m4a", "webm", "mov", "mkv"}
+        ):
+            continue
+        # Raw format IDs can include characters used by yt-dlp's selector language.
+        if not isinstance(fmt.get("format_id"), str):
+            continue
+        allowed_formats.append(fmt)
+
     audios = [
         fmt
-        for fmt in formats
+        for fmt in allowed_formats
         if fmt.get("vcodec") == "none" and fmt.get("acodec") not in {None, "none"}
     ]
-    videos = [fmt for fmt in formats if fmt.get("vcodec") != "none" and resolution(fmt)]
-    return videos, audios
-
-
-def video_candidates(video, audios):
-    streams = (
-        [(video, audio) for audio in audios]
-        if video.get("acodec") == "none" and audios
-        else [(video,)]
+    audios.sort(
+        key=lambda fmt: (fmt.get("ext") == "m4a", number(fmt.get("abr"))), reverse=True
     )
-    for pair in streams:
-        audio = pair[-1]
-        compatible = (
-            video.get("ext") == "mp4"
-            and (avc(video) or not video.get("vcodec"))
-            and (
-                aac(audio) or (len(pair) == 1 and video.get("acodec") in {None, "none"})
-            )
-        )
-        yield pair, "mp4" if compatible else "mkv" if len(pair) == 2 else "document"
-
-
-def stream_size(pair):
-    return (file_size(pair) or 0) + (100_000 if len(pair) == 2 else 0)
-
-
-def plan_for(pair, container):
-    return {"ids": [fmt["format_id"] for fmt in pair], "container": container}
-
-
-def video_plans(info, ceiling):
-    """Prefer playable MP4 copies at or below the target, then one local conversion."""
-    videos, audios = media_formats(info)
-    copies = {}
-    convert = None
+    videos = [
+        fmt
+        for fmt in allowed_formats
+        if fmt.get("vcodec") != "none" and fmt["ext"] != "m4a"
+    ]
+    plans = []
     for video in videos:
-        quality = resolution(video)
-        for pair, container in video_candidates(video, audios):
-            size = stream_size(pair)
-            has_audio = pair[-1].get("acodec") != "none"
-            rate = number(video.get("tbr"))
-            if size <= UPLOAD_LIMIT and quality <= ceiling and container == "mp4":
-                rank = (has_audio, rate, number(pair[-1].get("abr")))
-                previous = copies.get(quality)
-                if previous is None or rank > previous[0]:
-                    copies[quality] = (
-                        rank,
-                        {**plan_for(pair, container), "height": quality},
-                    )
-            if size <= FILE_LIMIT:
-                rank = (
-                    has_audio,
-                    quality <= ceiling,
-                    -abs(quality - ceiling),
-                    container == "mp4",
-                    -size,
-                )
-                if convert is None or rank > convert[0]:
-                    convert = (
-                        rank,
-                        {
-                            **plan_for(pair, container),
-                            "height": min(quality, ceiling),
-                            "convert": True,
-                        },
-                    )
-
-    qualities = sorted(copies, reverse=True)
-    if len(qualities) > 4:
-        qualities = [*qualities[:3], qualities[-1]]
-    plans = [copies[quality][1] for quality in qualities]
-    if convert:
-        plans.append(convert[1])
-    return plans
-
-
-def audio_plan(info):
-    videos, audios = media_formats(info)
-    sources = audios + [fmt for fmt in videos if fmt.get("acodec") != "none"]
-    fitting = [fmt for fmt in sources if (file_size((fmt,)) or 0) <= UPLOAD_LIMIT]
-    if not fitting:
-        return None
-    fmt = max(
-        fitting,
-        key=lambda item: (
-            item in audios and item.get("ext") == "m4a",
-            item in audios,
-            number(item.get("abr")),
-        ),
-    )
-    container = "m4a" if fmt in audios and fmt.get("ext") == "m4a" else "mp3"
-    return plan_for((fmt,), container)
+        if video.get("acodec") == "none" and audios:
+            pairs = [(video, audio) for audio in audios[:4]]
+        else:
+            pairs = [(video,)]
+        for pair in pairs:
+            size = source_size(pair)
+            if size is not None and size > FILE_LIMIT:
+                continue
+            height = resolution(video)
+            compatible = (
+                video["ext"] == "mp4"
+                and (avc(video) or not video.get("vcodec"))
+                and (len(pair) == 1 or aac(pair[-1]))
+            )
+            container = (
+                "mp4" if compatible else "mkv" if len(pair) > 1 else video["ext"]
+            )
+            # Prefer sound, then up to 1080p, and playable MP4 at equal resolution.
+            rank = (
+                pair[-1].get("acodec") != "none",
+                height <= 1080,
+                height if height <= 1080 else -height,
+                compatible,
+                number(video.get("tbr")),
+            )
+            plans.append((rank, pair, container, size))
+    plans.sort(key=lambda item: item[0], reverse=True)
+    # Try at most three distinct videos so a broken format cannot monopolize the queue.
+    used = set()
+    result = []
+    for _, pair, container, size in plans:
+        if pair[0]["format_id"] not in used:
+            result.append((pair, container, size))
+            used.add(pair[0]["format_id"])
+        if len(result) == 3:
+            break
+    return result

@@ -16,7 +16,8 @@ WORKDIR /app
 COPY requirements.txt constraints.txt ./
 RUN python -m pip install --no-cache-dir -r requirements.txt && python -m pip check \
     && deno --version && ffmpeg -version
-COPY bot.py media.py worker.py server.py ./
+COPY media.py worker.py server.py ./
+COPY static ./static
 USER 10001:10001
 EXPOSE 10000
 CMD ["python", "server.py"]

@@ -1,12 +1,9 @@
-"""Isolated yt-dlp job. Stdout carries bounded JSON events only."""
+"""Extract and fetch a single platform video in a bounded subprocess."""
 
 import ipaddress
 import json
-import os
 import resource
-import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
@@ -16,14 +13,15 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
 from media import (
+    DURATION_LIMIT,
     FILE_LIMIT,
     PLATFORMS,
-    UPLOAD_LIMIT,
-    audio_plan,
+    allowed_host,
+    allowed_media_url,
+    download_plans,
     normalize_url,
     number,
     reject_media,
-    video_plans,
 )
 
 
@@ -32,346 +30,311 @@ def emit(**event):
 
 
 class MediaError(Exception):
-    def __init__(self, message, *, retryable=False):
+    def __init__(self, message, code):
         super().__init__(message)
-        self.retryable = retryable
+        self.code = code
 
 
 class QuietLogger:
     def __init__(self):
-        self.last_error = ""
+        self.error_code = "unknown"
 
     def debug(self, _message):
         pass
 
-    def warning(self, _message):
-        pass
+    def warning(self, message):
+        # Warnings may contain URLs. Classify them without printing their bodies.
+        code = classify(message)
+        if code != "unknown":
+            self.error_code = code
 
-    def error(self, message):
-        self.last_error = message.lower()
+    error = warning
 
 
-def guard_media_dns(resolve):
-    # Restrict DNS results used by the Python media worker, including HTTP redirects.
-    # The resolver still runs normally and can access the system's configured DNS server.
-    def lookup(*args, **kwargs):
-        addresses = []
-        for record in resolve(*args, **kwargs):
+def classify(raw):
+    raw = str(raw).lower()
+    for markers, code in (
+        (
+            ("file too large", "exceeds the size limit", "larger than max-filesize"),
+            "too_large",
+        ),
+        (("no space left", "disk quota"), "no_disk_space"),
+        (("429", "too many requests", "rate-limit"), "platform_rate_limit"),
+        (
+            (
+                "confirm you’re not a bot",
+                "confirm you're not a bot",
+                "captcha",
+                "sign in",
+                "login",
+                "log in",
+                "private",
+            ),
+            "platform_restricted",
+        ),
+        (("403", "forbidden"), "platform_forbidden"),
+        (("404", "not found", "unavailable", "removed"), "not_found"),
+        (("timed out", "timeout"), "network_timeout"),
+        (
+            ("connection", "temporary failure", "unable to download webpage"),
+            "network_error",
+        ),
+    ):
+        if any(marker in raw for marker in markers):
+            return code
+    return "unknown"
+
+
+def guard_dns(platform, resolve):
+    def lookup(host, port, *args, **kwargs):
+        if (
+            port not in {443, "443", "https"}
+            or not isinstance(host, str)
+            or not allowed_host(platform, host)
+        ):
+            raise socket.gaierror(socket.EAI_NONAME, "Blocked media domain")
+        records = []
+        for record in resolve(host, port, *args, **kwargs):
             ip = ipaddress.ip_address(record[4][0].split("%", 1)[0])
             if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
                 ip = ip.ipv4_mapped
-            if ip.is_global and not ip.is_multicast:
-                addresses.append(record)
-        if not addresses:
-            raise socket.gaierror(socket.EAI_NONAME, "Media address is not public")
-        return addresses
+            if (
+                ip.is_global
+                and not ip.is_multicast
+                and not getattr(ip, "is_site_local", False)
+            ):
+                records.append(record)
+        if not records:
+            raise socket.gaierror(socket.EAI_NONAME, "Blocked non-public media address")
+        return records
 
     return lookup
 
 
-def configure(runtime="deno"):
-    runtime_path = shutil.which(runtime)
+class PlatformDL(YoutubeDL):
+    def urlopen(self, request):
+        url = (
+            request
+            if isinstance(request, str)
+            else getattr(request, "url", getattr(request, "full_url", None))
+        )
+        if not allowed_media_url(self.params["platform"], url):
+            raise DownloadError("Blocked media domain")
+        return super().urlopen(request)
+
+
+def options_for(platform, logger):
     return {
-        "js_runtimes": {runtime: {"path": runtime_path}} if runtime_path else {},
-        "remote_components": set(),
+        "platform": platform,
+        "allowed_extractors": PLATFORMS[platform][1],
         "quiet": True,
+        "nocolor": True,
+        "noprogress": True,
         "noplaylist": True,
         "cachedir": False,
-        "noprogress": True,
         "enable_file_urls": False,
-        "nocolor": True,
-        "socket_timeout": 12,
-        "retries": 2,
-        "extractor_retries": 1,
-        "fragment_retries": 2,
+        "proxy": "",
+        "socket_timeout": 8,
+        "retries": 1,
+        "extractor_retries": 0,
+        "fragment_retries": 1,
         "skip_unavailable_fragments": False,
         "concurrent_fragment_downloads": 1,
-        "ratelimit": 4 * 1024 * 1024,
+        "ratelimit": 6 * 1024 * 1024,
         "max_filesize": FILE_LIMIT,
-        "outtmpl": "media.%(ext)s",
+        "remote_components": set(),
+        "js_runtimes": {"deno": {}},
+        "logger": logger,
+        "postprocessor_args": {
+            # FFmpeg only handles files written by the guarded downloader.
+            "ffmpeg_i": ["-protocol_whitelist", "file,pipe", "-threads", "1"],
+            "ffmpeg_o": ["-threads", "1"],
+        },
         "match_filter": lambda info, *, incomplete: (
             None if incomplete else reject_media(info)
         ),
-        "hls_prefer_native": True,
-        "postprocessor_args": {
-            "ffmpeg_i": ["-threads", "1"],
-            "ffmpeg_o": ["-threads", "1"],
-        },
-        "nopart": False,
     }
 
 
-def available_info(ydl, url):
-    info = ydl.extract_info(url, download=False)
-    if not info:
-        raise MediaError("I couldn’t open that video. Check the link and try again.")
+def failure_message(code):
+    if code in {"platform_restricted", "platform_forbidden", "platform_rate_limit"}:
+        return "This platform didn’t allow the download. Try another public video or try again later."
+    if code == "too_large":
+        return "This video is too large for the free service. Try a shorter video."
+    if code in {"network_timeout", "network_error"}:
+        return "The video site took too long to respond. Try again in a moment."
+    if code == "not_found":
+        return "I couldn’t find that video. Check that the link still opens."
+    return "I couldn’t download that video. Try another public link."
+
+
+def fetch_video(platform, url, *, downloader=PlatformDL, plans_for=download_plans):
+    logger = QuietLogger()
+    options = options_for(platform, logger)
+    started = time.monotonic()
+    try:
+        with downloader(options) as runner:
+            info = runner.extract_info(url, download=False)
+    except DownloadError as error:
+        code = logger.error_code if logger.error_code != "unknown" else classify(error)
+        emit(
+            stage="extraction_failed",
+            reason=code,
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+        )
+        raise MediaError(failure_message(code), code) from None
+    if not isinstance(info, dict):
+        raise MediaError("I couldn’t open that public video.", "no_metadata")
     if reason := reject_media(info):
-        raise MediaError(reason)
-    return info
-
-
-def download_audio(ydl, url):
-    info = available_info(ydl, url)
-    plan = audio_plan(info)
-    if not plan:
-        raise MediaError(
-            "I couldn’t get the audio. Try a shorter video or a different link."
-        )
-    return download_plan(ydl, info, plan)
-
-
-def download_plan(ydl, info, plan, *, overrides=None):
-    config = {**ydl.params, **(overrides or {})}
-    info = dict(info)
-    config["format"] = "+".join(plan["ids"])
-    if len(plan["ids"]) == 2:
-        config["merge_output_format"] = plan["container"]
-    if plan["container"] == "mp3":
-        config["postprocessors"] = [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "96",
-            }
-        ]
-    # Clear the default selection before applying the requested format to the same metadata.
-    info.pop("requested_formats", None)
-    info.pop("requested_downloads", None)
-    with YoutubeDL(config) as downloader:
-        result = downloader.process_ie_result(info, download=True)
-    if not result:
-        raise MediaError("The selected format could not be downloaded.")
-    return plan["container"]
-
-
-def too_large(message):
-    return any(
-        hint in message
-        for hint in ("too large", "file size limit", "filesize", "errno 27")
-    )
-
-
-def convert_video(source, destination, ceiling, duration):
-    # Re-encode only a bounded-length clip, with a bitrate well below the upload cap.
-    if not duration:
-        probe = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file,pipe",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "json",
-                str(source),
-            ],
-            capture_output=True,
-            timeout=8,
-            check=True,
-        )
-        duration = number(float(json.loads(probe.stdout)["format"]["duration"]))
-    if not 0 < duration <= 300:
-        raise MediaError("This video is too big to send. Try a shorter video.")
-    bitrate = min(2_500_000, int(UPLOAD_LIMIT * 0.90 * 8 / duration) - 96_000)
-    # Scale the shorter side, preserving orientation and even dimensions for Telegram.
-    scale = (
-        f"scale=w='if(gte(iw,ih),-2,trunc(min(iw,{ceiling})/2)*2)'"
-        f":h='if(gte(iw,ih),trunc(min(ih,{ceiling})/2)*2,-2)'"
-    )
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-nostdin",
-            "-v",
-            "error",
-            "-threads",
-            "1",
-            "-filter_threads",
-            "1",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-i",
-            str(source),
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
-            "-vf",
-            scale,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-pix_fmt",
-            "yuv420p",
-            "-threads",
-            "1",
-            "-b:v",
-            str(bitrate),
-            "-maxrate",
-            str(bitrate),
-            "-bufsize",
-            str(bitrate),
-            "-c:a",
-            "aac",
-            "-b:a",
-            "96k",
-            "-max_muxing_queue_size",
-            "128",
-            "-map_metadata",
-            "-1",
-            "-movflags",
-            "+faststart",
-            str(destination),
+        raise MediaError(reason, "unsupported_video")
+    if number(info.get("duration")) > DURATION_LIMIT:
+        raise MediaError("This video is longer than the 20-minute limit.", "too_long")
+    # Pin unique safe IDs so the second yt-dlp pass cannot reinterpret platform IDs.
+    info = {
+        **info,
+        "formats": [
+            {**fmt, "format_id": str(index)}
+            for index, fmt in enumerate(info.get("formats") or [], 1)
+            if isinstance(fmt, dict)
         ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=90,
-        check=True,
+    }
+    plans = plans_for(info, platform)
+    emit(
+        stage="extracted",
+        choices=len(plans),
+        elapsed_ms=int((time.monotonic() - started) * 1000),
     )
-
-
-def download_video(ydl, url, ceiling, destination):
-    info = available_info(ydl, url)
-    for plan in video_plans(info, ceiling):
-        with tempfile.TemporaryDirectory(dir=destination.parent) as folder:
+    if not plans:
+        raise MediaError(
+            "No downloadable version of this video was available. Try another public link.",
+            "no_formats",
+        )
+    problem = "unknown"
+    for index, (pair, container, estimate) in enumerate(plans, 1):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as folder:
+            marks = {}
+            last_update = 0.0
             paths = []
-            options = {
-                "outtmpl": str(Path(folder) / "source.%(ext)s"),
-                "post_hooks": [paths.append],
-            }
-            try:
-                download_plan(ydl, info, plan, overrides=options)
-            except (DownloadError, OSError):
-                if too_large(ydl.params["logger"].last_error):
-                    continue
-                raise
-            if len(paths) != 1:
-                # yt-dlp can skip an oversized file without returning a download error.
-                continue
-            output = Path(paths[0])
-            if not output.is_file():
-                continue
-            if plan.get("convert"):
-                converted = Path(folder) / "converted.mp4"
-                try:
-                    convert_video(
-                        output, converted, plan["height"], number(info.get("duration"))
+
+            def progress(data):
+                nonlocal last_update
+                if data.get("status") not in {"downloading", "finished"}:
+                    return
+                key = data.get("filename")
+                marks[key] = (  # noqa: B023
+                    data.get("downloaded_bytes") or data.get("total_bytes") or 0,
+                    data.get("total_bytes") or data.get("total_bytes_estimate") or 0,
+                )
+                received = sum(item[0] for item in marks.values())  # noqa: B023
+                if received > FILE_LIMIT:
+                    raise MediaError(failure_message("too_large"), "too_large")
+                if time.monotonic() - last_update >= 1:
+                    last_update = time.monotonic()
+                    total = estimate or (  # noqa: B023
+                        sum(item[1] for item in marks.values())  # noqa: B023
+                        if len(marks) == len(pair)  # noqa: B023
+                        else 0
                     )
-                except (subprocess.SubprocessError, ValueError, KeyError):
-                    raise MediaError(
-                        "I couldn’t make this video small enough. Try a shorter video."
-                    ) from None
-                output = converted
-            if 0 < output.stat().st_size <= UPLOAD_LIMIT:
-                output.replace(destination)
-                return plan["height"]
-    raise MediaError(
-        "I couldn’t get a small enough video. Try a shorter video or a different link."
-    )
+                    emit(
+                        progress=min(98, int(received * 100 / total))
+                        if total
+                        else None,
+                        bytes=received,
+                    )
+
+            def postprocess(data):
+                if data.get("status") == "started":
+                    emit(stage="preparing")
+
+            # A callable selector carries validated format dictionaries directly, without parsing format IDs.
+            def select(context, pair=pair, container=container):
+                formats = {fmt["format_id"]: fmt for fmt in context["formats"]}
+                streams = [
+                    formats[fmt["format_id"]]
+                    for fmt in pair
+                    if fmt["format_id"] in formats
+                ]
+                if len(streams) == 1 and len(pair) == 1:
+                    yield streams[0]
+                elif len(streams) == len(pair):
+                    yield {
+                        "format_id": "+".join(fmt["format_id"] for fmt in streams),
+                        "ext": container,
+                        "requested_formats": streams,
+                        "protocol": "+".join(fmt["protocol"] for fmt in streams),
+                    }
+
+            info.pop("requested_formats", None)
+            info.pop("requested_downloads", None)
+            emit(stage="download_started", attempt=index, estimate_bytes=estimate)
+            logger.error_code = "unknown"
+            try:
+                with downloader(
+                    {
+                        **options,
+                        "format": select,
+                        "outtmpl": str(Path(folder) / "source.%(ext)s"),
+                        "merge_output_format": container,
+                        "progress_hooks": [progress],
+                        "postprocessor_hooks": [postprocess],
+                        "post_hooks": [paths.append],
+                    }
+                ) as runner:
+                    runner.process_ie_result(dict(info), download=True)
+            except (DownloadError, MediaError, OSError) as error:
+                problem = (
+                    error.code if isinstance(error, MediaError) else logger.error_code
+                )
+                if problem == "unknown":
+                    problem = classify(error)
+                emit(stage="download_failed", reason=problem, attempt=index)
+                if problem in {
+                    "platform_rate_limit",
+                    "platform_restricted",
+                    "network_timeout",
+                    "no_disk_space",
+                }:
+                    break
+                continue
+            if len(paths) != 1:
+                problem = "unavailable_format"
+                emit(stage="download_failed", reason=problem, attempt=index)
+                continue
+            path = Path(paths[0])
+            actual_bytes = path.stat().st_size
+            if actual_bytes == 0 or actual_bytes > FILE_LIMIT:
+                problem = "too_large" if actual_bytes else "empty_file"
+                emit(stage="download_failed", reason=problem, bytes=actual_bytes)
+                continue
+            name = f"video.{container}"
+            path.replace(name)
+            emit(stage="download_complete", bytes=actual_bytes)
+            return name
+    raise MediaError(failure_message(problem), problem)
 
 
 def main():
-    op, raw_url, *args = sys.argv[1:]
-    platform, url = normalize_url(raw_url)
-    socket.getaddrinfo = guard_media_dns(socket.getaddrinfo)
-    logger = QuietLogger()
-    _, hard_limit = resource.getrlimit(resource.RLIMIT_FSIZE)
-    limit = (
-        FILE_LIMIT
-        if hard_limit == resource.RLIM_INFINITY
-        else min(FILE_LIMIT, hard_limit)
-    )
-    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard_limit))
-    config = configure(os.environ.get("CLIPFETCH_JS_RUNTIME", "deno"))
-    paths = []
-    last_progress = 0.0
-
-    def report_progress(data):
-        nonlocal last_progress
-        if (
-            data.get("status") != "downloading"
-            or time.monotonic() - last_progress < 0.8
-        ):
-            return
-        last_progress = time.monotonic()
-        done = data.get("downloaded_bytes") or 0
-        total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
-        emit(
-            progress=round(min(100, 100 * done / total)) if total else None, bytes=done
-        )
-
-    def report_processing(data):
-        if data.get("status") == "started":
-            emit(phase="Preparing file…")
-
-    config.update(
-        {
-            "logger": logger,
-            "allowed_extractors": PLATFORMS[platform][1],
-            "progress_hooks": [report_progress],
-            "postprocessor_hooks": [report_processing],
-            "post_hooks": [paths.append],
-        }
+    platform, url = normalize_url(sys.argv[1])
+    socket.getaddrinfo = guard_dns(platform, socket.getaddrinfo)
+    _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    cap = FILE_LIMIT + 1
+    resource.setrlimit(
+        resource.RLIMIT_FSIZE, (min(cap, hard) if hard >= 0 else cap, hard)
     )
     try:
-        with YoutubeDL(config) as ydl:
-            if op != "download" or len(args) != 1:
-                raise RuntimeError("Invalid worker invocation")
-            if args[0] != "audio":
-                if not args[0].isdecimal() or not 1 <= int(args[0]) <= 1080:
-                    raise RuntimeError("Invalid requested quality")
-                height = download_video(
-                    ydl, url, int(args[0]), Path.cwd() / "media.mp4"
-                )
-                emit(file="media.mp4", height=height)
-                return 0
-            container = download_audio(ydl, url)
-        if len(paths) != 1:
-            raise MediaError("I couldn’t get that file. Try a shorter video.")
-        output = Path(paths[0])
-        if not output.is_file() or not 0 < output.stat().st_size <= UPLOAD_LIMIT:
-            raise MediaError("This file is too big to send. Try a shorter video.")
-        emit(file=output.name, container=container)
-        return 0
+        emit(file=fetch_video(platform, url))
     except MediaError as error:
-        emit(error=str(error), retryable=error.retryable)
-    except (DownloadError, OSError) as error:
-        message = logger.last_error
-        if too_large(message):
-            emit(error="This video is too big to send. Try a shorter video.")
-        elif any(
-            hint in message
-            for hint in ("login", "log in", "sign in", "private", "403", "captcha")
-        ):
-            emit(
-                error="I couldn’t open that video. Try a public link you have permission to use."
-            )
-        else:
-            transient = isinstance(error, (TimeoutError, ConnectionError)) or any(
-                hint in message
-                for hint in (
-                    "timed out",
-                    "timeout",
-                    "connection",
-                    "429",
-                    "temporarily",
-                    "http error 50",
-                    "incomplete read",
-                )
-            )
-            emit(
-                error="I couldn’t get that video. Check the link and send it again.",
-                retryable=transient,
-            )
-    return 1
+        emit(error=str(error), reason=error.code)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except Exception:  # noqa: BLE001 - Raw errors can contain signed URLs or response data.
-        emit(error="Something went wrong. Try sending the link again.")
+    except Exception as error:  # noqa: BLE001 - upstream error bodies can contain signed URLs.
+        emit(
+            error="Something went wrong preparing the video. Try again in a moment.",
+            reason=classify(error),
+        )
         raise SystemExit(1)

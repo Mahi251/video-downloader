@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!requirements.txt
+!bot.py
+!media.py
+!worker.py
+!server.py
+!constraints.txt

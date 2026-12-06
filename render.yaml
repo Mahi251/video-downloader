@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: clipfetch
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET_SEED
+        generateValue: true
+      - key: TELEGRAM_ALLOWED_IDS
+        sync: false

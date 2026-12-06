@@ -2,10 +2,12 @@ import asyncio
 import os
 import socket
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from test_clipfetch import YOUTUBE, callback, message
 
@@ -31,6 +33,7 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
             TELEGRAM_ID,
             10001,
             self.root,
+            "abcdef012345",
         )
         self.api = AsyncMock(spec=Telegram)
         self.api.send.return_value = {"message_id": 45}
@@ -58,6 +61,7 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         async with client.get("/healthz") as resp:
             self.assertEqual(resp.status, 200)
             self.assertEqual(await resp.text(), "ok\n")
+            self.assertEqual(resp.headers.get("X-ClipFetch-Revision"), "abcdef012345")
         self.assertEqual(
             await self.post(client, message(TELEGRAM_ID, "/start"), headers={}), 403
         )
@@ -83,10 +87,29 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         )
         self.api.send.assert_not_awaited()
 
-    async def test_registers_webhook_without_discarding_updates(self):
-        client = await self.start(register=True)
-        await client.get("/healthz")
-        self.api.request.assert_awaited_once_with(
+    async def test_registers_webhook_and_logs_sanitized_delivery_status(self):
+        recent = int(time.time())
+        self.api.request.side_effect = [
+            True,
+            {"username": "ClipFetchExampleBot"},
+            {
+                "url": self.config.webhook_url,
+                "allowed_updates": ["message", "callback_query"],
+                "pending_update_count": 3,
+                "max_connections": 1,
+                "last_error_date": recent,
+                "last_error_message": "Wrong response from the webhook: 403 Forbidden "
+                + SECRET,
+            },
+        ]
+        with self.assertLogs("clipfetch", level="INFO") as logs:
+            client = await self.start(register=True)
+            async with client.get("/healthz") as health:
+                self.assertEqual(health.headers["X-ClipFetch-Webhook"], "verified")
+                self.assertEqual(
+                    health.headers["X-ClipFetch-Delivery"], "recent_error_reported"
+                )
+        self.api.request.assert_any_await(
             "setWebhook",
             {
                 "url": self.config.webhook_url,
@@ -96,18 +119,85 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
                 "drop_pending_updates": False,
             },
         )
+        self.api.request.assert_any_await("getMe", {})
+        self.api.request.assert_any_await("getWebhookInfo", {})
+        output = "\n".join(logs.output)
+        self.assertIn("username=@ClipFetchExampleBot", output)
+        self.assertIn("url_matches=True subscriptions_match=True", output)
+        self.assertIn(f"pending=3 last_error=http_403 last_error_at={recent}", output)
+        self.assertNotIn(SECRET, output)
+        self.assertNotIn("Forbidden", output)
 
-    async def test_duplicate_delivery_runs_once_even_after_message_throttle(self):
+    async def test_distinct_back_to_back_messages_are_handled_but_replays_are_deduplicated(
+        self,
+    ):
         client = await self.start()
-        with patch("server.DELIVERY_TTL", 60):
-            # Delivery time and the chat throttle share the fake clock.
+        self.assertEqual(
+            await self.post(client, message(TELEGRAM_ID, "/start launch")), 200
+        )
+        self.assertIn("Send one YouTube", self.api.send.call_args.args[1])
+        self.assertEqual(
+            await self.post(client, message(TELEGRAM_ID, "/id@ExampleBot"), 11), 200
+        )
+        self.assertIn(str(TELEGRAM_ID), self.api.send.call_args.args[1])
+        self.assertEqual(
+            await self.post(client, message(TELEGRAM_ID, "/id@ExampleBot"), 11), 200
+        )
+        self.assertEqual(self.api.send.await_count, 2)
+
+    async def test_authorization_outcomes_do_not_log_sender_ids_or_content(self):
+        client = await self.start()
+        non_text = message(TELEGRAM_ID, "attachment")
+        non_text["message"].pop("text")
+        with self.assertLogs("clipfetch", level="INFO") as logs:
             self.assertEqual(
-                await self.post(client, message(TELEGRAM_ID, "/start")), 200
+                await self.post(client, message(9988776655, "private-message")), 200
             )
-            self.assertEqual(
-                await self.post(client, message(TELEGRAM_ID, "/start")), 200
+            self.assertEqual(await self.post(client, non_text, 11), 200)
+        output = "\n".join(logs.output)
+        self.assertIn("telegram_webhook_received kind=message", output)
+        self.assertIn("reason=sender_not_allowlisted", output)
+        self.assertIn("result=allowed", output)
+        self.assertIn("reason=non_text_message", output)
+        for private in (
+            str(TELEGRAM_ID),
+            "9988776655",
+            "private-message",
+            FAKE_TOKEN,
+            SECRET,
+        ):
+            self.assertNotIn(private, output)
+        self.api.send.assert_awaited_once_with(
+            TELEGRAM_ID, "Send the video as a link in a text message."
+        )
+
+    async def test_api_error_logs_are_sanitized_and_invalid_success_is_retryable(self):
+        async def reply(request):
+            if request.match_info["case"] == "transient":
+                return web.json_response({"ok": True})
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error_code": 403,
+                    "description": "bot was blocked " + SECRET,
+                },
+                status=403,
             )
-        self.api.send.assert_awaited_once()
+
+        app = web.Application()
+        app.router.add_post("/{case}", reply)
+        async with TestClient(TestServer(app)) as local:
+            api = Telegram(local.session, FAKE_TOKEN)
+            api.base = str(local.make_url("/"))
+            with self.assertLogs("clipfetch", level="WARNING") as logs:
+                with self.assertRaises(TelegramError) as malformed:
+                    await api.request("transient", {})
+                with self.assertRaises(TelegramError) as blocked:
+                    await api.request("blocked", {})
+            self.assertEqual(malformed.exception.code, 0)
+            self.assertEqual(blocked.exception.code, 403)
+            self.assertIn("reason=bot_blocked", "\n".join(logs.output))
+            self.assertNotIn(SECRET, "\n".join(logs.output))
 
     async def test_transient_api_failure_requests_telegram_retry(self):
         client = await self.start()

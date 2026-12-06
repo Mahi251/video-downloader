@@ -11,7 +11,6 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -24,6 +23,7 @@ SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
 DELIVERY_TTL = 24 * 60 * 60
 DELIVERY_LIMIT = 2048
 REQUEST_LIMIT = 64 * 1024
+WEBHOOK_UPDATES = ("message", "callback_query")
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,7 @@ class Config:
     user_id: int
     port: int
     temp_root: Path
+    revision: str = ""
 
     @classmethod
     def from_environment(cls):
@@ -48,14 +49,8 @@ class Config:
         secret = hmac.digest(
             seed.encode(), b"clipfetch-telegram-webhook-v1", "sha256"
         ).hex()
-        url = urlsplit(os.environ.get("RENDER_EXTERNAL_URL", ""))
-        if (
-            url.scheme != "https"
-            or not re.fullmatch(r"[a-z0-9-]+\.onrender\.com", url.netloc)
-            or url.path not in {"", "/"}
-            or url.query
-            or url.fragment
-        ):
+        origin = os.environ.get("RENDER_EXTERNAL_URL", "")
+        if not re.fullmatch(r"https://[a-z0-9-]+\.onrender\.com/?", origin):
             raise ValueError(
                 "RENDER_EXTERNAL_URL must be this service's HTTPS onrender.com origin."
             )
@@ -67,14 +62,22 @@ class Config:
         port = os.environ.get("PORT", "10000")
         if not port.isdecimal() or not 1 <= int(port) <= 65535:
             raise ValueError("PORT must be a valid TCP port.")
+        revision = os.environ.get("RENDER_GIT_COMMIT", "")
         return cls(
             token,
             secret,
-            f"{url.scheme}://{url.netloc}{WEBHOOK_PATH}",
+            origin.rstrip("/") + WEBHOOK_PATH,
             int(raw_id),
             int(port),
             Path("/tmp/clipfetch-media"),
+            revision[:12] if re.fullmatch(r"[0-9a-f]{40}", revision) else "",
         )
+
+
+@dataclass
+class WebhookStatus:
+    configuration: str = "checking"
+    delivery: str = "unknown"
 
 
 def prepare_temp(directory):
@@ -122,31 +125,118 @@ async def register_webhook(api, config):
         "url": config.webhook_url,
         "secret_token": config.webhook_secret,
         "max_connections": 1,
-        "allowed_updates": ["message", "callback_query"],
+        "allowed_updates": list(WEBHOOK_UPDATES),
         "drop_pending_updates": False,
     }
     delay = 2
     while True:
         try:
-            await api.request("setWebhook", payload)
+            if await api.request("setWebhook", payload) is not True:
+                raise TelegramError(0, reason="invalid_registration_response")
             LOG.info("Telegram webhook registered.")
-            return
+            return True
         except TelegramError as error:
             if error.code in {400, 401, 403, 404}:
                 LOG.error(
                     "Telegram refused webhook registration (%s). Check the bot token and service URL.",
                     error.code,
                 )
-                return
+                return False
             LOG.warning("Telegram webhook registration will retry (%s).", error.code)
             await asyncio.sleep(max(delay, error.retry_after))
             delay = min(delay * 2, 60)
 
 
+def delivery_error_label(raw):
+    if not isinstance(raw, str) or not raw:
+        return "none"
+    if match := re.search(
+        r"wrong response from the webhook:\s*([345][0-9]{2})\b", raw, re.IGNORECASE
+    ):
+        return f"http_{match[1]}"
+    value = raw.lower()
+    for phrase, label in (
+        ("timed out", "timeout"),
+        ("timeout", "timeout"),
+        ("certificate", "tls_error"),
+        ("ssl", "tls_error"),
+        ("resolve", "dns_error"),
+        ("connection refused", "connection_refused"),
+    ):
+        if phrase in value:
+            return label
+    return "other"
+
+
+async def check_webhook_info(api, config, status):
+    try:
+        info = await api.request("getWebhookInfo", {})
+    except TelegramError as error:
+        LOG.warning("telegram_webhook_status outcome=unavailable code=%s", error.code)
+        return
+    if not isinstance(info, dict):
+        LOG.warning("telegram_webhook_status outcome=invalid_response")
+        return
+    fields = [
+        info.get(key)
+        for key in ("pending_update_count", "last_error_date", "max_connections")
+    ]
+    pending, last_error_at, connections = [
+        item if type(item) is int else None for item in fields
+    ]
+    allowed = info.get("allowed_updates")
+    url_matches = info.get("url") == config.webhook_url
+    subscriptions_match = isinstance(allowed, list) and {
+        item for item in allowed if isinstance(item, str)
+    } == set(WEBHOOK_UPDATES)
+    status.configuration = (
+        "verified"
+        if url_matches and subscriptions_match and connections == 1
+        else "mismatch"
+    )
+    delivery_error = delivery_error_label(info.get("last_error_message"))
+    # Telegram may retain an older error after delivery recovers.
+    recent_error = last_error_at is not None and time.time() - last_error_at <= 300
+    status.delivery = (
+        "recent_error_reported" if recent_error else "no_recent_error_reported"
+    )
+    LOG.info(
+        "telegram_webhook_status url_matches=%s subscriptions_match=%s max_connections=%s "
+        "pending=%s last_error=%s last_error_at=%s",
+        url_matches,
+        subscriptions_match,
+        connections,
+        pending,
+        delivery_error,
+        last_error_at,
+    )
+
+
+async def configure_webhook(api, config, status):
+    if not await register_webhook(api, config):
+        status.configuration = "registration_failed"
+        return
+    try:
+        identity = await api.request("getMe", {})
+    except TelegramError as error:
+        LOG.warning("telegram_bot_identity outcome=unavailable code=%s", error.code)
+    else:
+        username = identity.get("username", "") if isinstance(identity, dict) else ""
+        if isinstance(username, str) and re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+            LOG.info("telegram_bot_identity username=@%s", username)
+    # Capture both the registration state and deliveries during the initial wake-up.
+    for delay in (0, 15, 45):
+        if delay:
+            await asyncio.sleep(delay)
+        await check_webhook_info(api, config, status)
+
+
 def create_app(config, *, api_factory=Telegram, register=True):
     app = web.Application(client_max_size=REQUEST_LIMIT)
     deliveries = Deliveries()
+    status = WebhookStatus()
     service = None
+    last_rejection = float("-inf")
 
     async def lifecycle(_app):
         nonlocal service
@@ -155,7 +245,9 @@ def create_app(config, *, api_factory=Telegram, register=True):
             api = api_factory(session, config.token)
             service = Bot(api, {config.user_id}, temp_root=config.temp_root)
             registration = (
-                asyncio.create_task(register_webhook(api, config)) if register else None
+                asyncio.create_task(configure_webhook(api, config, status))
+                if register
+                else None
             )
             try:
                 yield
@@ -170,13 +262,30 @@ def create_app(config, *, api_factory=Telegram, register=True):
 
     async def health(_request):
         # Telegram outages must not cause Render to restart an otherwise healthy bot.
-        return web.Response(text="ok\n", status=503 if service.stopping else 200)
+        headers = {
+            "Cache-Control": "no-store",
+            "X-ClipFetch-Webhook": status.configuration,
+            "X-ClipFetch-Delivery": status.delivery,
+        }
+        if config.revision:
+            headers["X-ClipFetch-Revision"] = config.revision
+        return web.Response(
+            text="ok\n", headers=headers, status=503 if service.stopping else 200
+        )
 
     async def webhook(request):
+        nonlocal last_rejection
         header = request.headers.getall(SECRET_HEADER, [])
         if len(header) != 1 or not hmac.compare_digest(
             header[0].encode(), config.webhook_secret.encode()
         ):
+            now = time.monotonic()
+            if now - last_rejection >= 60:
+                last_rejection = now
+                reason = (
+                    "missing_secret_header" if not header else "invalid_secret_header"
+                )
+                LOG.warning("telegram_webhook_rejected reason=%s", reason)
             return web.Response(status=403)
         if service.stopping:
             return web.Response(status=503)
@@ -200,8 +309,15 @@ def create_app(config, *, api_factory=Telegram, register=True):
         ):
             return web.Response(status=400)
         update_id = update["update_id"]
-        if (status := deliveries.reserve(update_id)) is not None:
-            return web.Response(status=status)
+        kind = next((key for key in WEBHOOK_UPDATES if key in update), "unsupported")
+        if (http_status := deliveries.reserve(update_id)) is not None:
+            LOG.info(
+                "telegram_webhook_delivery kind=%s outcome=%s",
+                kind,
+                "duplicate" if http_status == 200 else "busy_retry",
+            )
+            return web.Response(status=http_status)
+        LOG.info("telegram_webhook_received kind=%s", kind)
         succeeded = False
         try:
             # Bot.handle returns after menu work or scheduling the download.
@@ -210,11 +326,25 @@ def create_app(config, *, api_factory=Telegram, register=True):
             succeeded = True
             return web.Response(status=200)
         except TelegramError as error:
-            if error.code in {0, 429} or error.code >= 500:
+            retry = error.code in {0, 429} or error.code >= 500
+            LOG.warning(
+                "telegram_webhook_processing_error kind=%s code=%s retry=%s",
+                kind,
+                error.code,
+                retry,
+            )
+            if retry:
                 return web.Response(status=503)
             # For example, a callback that expired while Render was waking up.
             succeeded = True
             return web.Response(status=200)
+        except Exception as error:  # noqa: BLE001 - The exception text may contain private data.
+            LOG.error(
+                "telegram_webhook_processing_error kind=%s exception_type=%s retry=True",
+                kind,
+                type(error).__name__,
+            )
+            return web.Response(status=503)
         finally:
             deliveries.finish(update_id, succeeded)
 

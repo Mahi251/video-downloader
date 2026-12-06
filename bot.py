@@ -24,11 +24,12 @@ PROGRESS_INTERVAL = 3
 
 
 class TelegramError(Exception):
-    def __init__(self, code, retry_after=0, too_large=False):
+    def __init__(self, code, retry_after=0, too_large=False, reason="api_error"):
         super().__init__(f"Telegram error {code}")
         self.code = code
         self.retry_after = retry_after
         self.too_large = too_large
+        self.reason = reason
 
 
 class JobError(Exception):
@@ -42,6 +43,19 @@ class Telegram:
 
     async def request(self, method, payload, *, form=None, timeout=8):
         try:
+            return await self._request(method, payload, form, timeout)
+        except TelegramError as error:
+            LOG.warning(
+                "telegram_api_error method=%s code=%s reason=%s retry_after=%s",
+                method,
+                error.code,
+                error.reason,
+                error.retry_after,
+            )
+            raise
+
+    async def _request(self, method, payload, form, timeout):
+        try:
             async with self.session.post(
                 self.base + method,
                 json=payload if form is None else None,
@@ -49,24 +63,64 @@ class Telegram:
                 timeout=aiohttp.ClientTimeout(total=timeout, sock_connect=6),
                 allow_redirects=False,
             ) as response:
-                if response.status == 413:
-                    raise TelegramError(413, too_large=True)
-                if response.status >= 500:
-                    raise TelegramError(response.status)
-                data = await response.json(content_type=None)
-                if not isinstance(data, dict):
-                    raise TelegramError(response.status)
-                if data.get("ok"):
+                status = response.status
+                if status == 413:
+                    raise TelegramError(413, too_large=True, reason="file_too_large")
+                if status >= 500:
+                    raise TelegramError(status, reason="upstream_unavailable")
+                try:
+                    data = await response.json(content_type=None)
+                except (ValueError, UnicodeError):
+                    raise TelegramError(
+                        status if status >= 400 else 0, reason="invalid_response"
+                    ) from None
+                if (
+                    isinstance(data, dict)
+                    and status == 200
+                    and data.get("ok") is True
+                    and "result" in data
+                ):
                     return data["result"]
-                description = data.get("description", "").lower()
-                raise TelegramError(
-                    data.get("error_code", response.status),
-                    data.get("parameters", {}).get("retry_after", 0),
-                    "file is too big" in description
-                    or "file is too large" in description,
+                if not isinstance(data, dict):
+                    raise TelegramError(
+                        status if status >= 400 else 0, reason="invalid_response"
+                    )
+
+                code = data.get("error_code")
+                if type(code) is not int or not 400 <= code < 600:
+                    code = status if status >= 400 else 0
+                parameters = data.get("parameters")
+                retry_after = (
+                    parameters.get("retry_after")
+                    if isinstance(parameters, dict)
+                    else None
                 )
-        except (aiohttp.ClientError, TimeoutError, ValueError) as error:
-            raise TelegramError(0) from error
+                description = data.get("description")
+                description = (
+                    description.lower() if isinstance(description, str) else ""
+                )
+                reason = "invalid_response" if not code else "api_error"
+                for phrase, label in (
+                    ("bot was blocked", "bot_blocked"),
+                    ("chat not found", "chat_not_found"),
+                    ("query is too old", "callback_expired"),
+                    ("message is not modified", "message_unchanged"),
+                    ("file is too big", "file_too_large"),
+                    ("file is too large", "file_too_large"),
+                ):
+                    if phrase in description:
+                        reason = label
+                        break
+                raise TelegramError(
+                    code,
+                    retry_after if type(retry_after) is int and retry_after > 0 else 0,
+                    reason == "file_too_large",
+                    reason,
+                )
+        except TimeoutError:
+            raise TelegramError(0, reason="timeout") from None
+        except (aiohttp.ClientError, ValueError):
+            raise TelegramError(0, reason="connection_or_protocol_error") from None
 
     async def send(self, chat, message, rows=None):
         payload = {"chat_id": chat, "text": message, "protect_content": True}
@@ -212,7 +266,21 @@ class Bot:
         self.menus = {}
         self.tasks = {}
         self.stopping = False
-        self.last_message = {}
+
+    def authorized_private_sender(self, message, sender):
+        user = private_sender(message, sender)
+        if user is None:
+            LOG.info(
+                "telegram_authorization result=denied reason=non_private_or_invalid_sender"
+            )
+        elif user not in self.allowed:
+            LOG.info(
+                "telegram_authorization result=denied reason=sender_not_allowlisted"
+            )
+        else:
+            LOG.info("telegram_authorization result=allowed")
+            return user
+        return None
 
     async def handle(self, update):
         if self.stopping:
@@ -220,17 +288,27 @@ class Bot:
         if "callback_query" in update:
             await self.callback(update["callback_query"])
             return
-        message = update.get("message", {})
-        user = private_sender(message, message.get("from", {}))
-        if user not in self.allowed or not isinstance(message.get("text"), str):
+        if "message" not in update:
+            LOG.info("telegram_update_ignored reason=unsupported_update")
             return
-        current = time.monotonic()
-        if current - self.last_message.get(user, -10) < 2:
+        message = update["message"]
+        user = self.authorized_private_sender(message, message.get("from", {}))
+        if user is None:
+            return
+        if not isinstance(message.get("text"), str):
+            LOG.info("telegram_update_ignored reason=non_text_message")
+            await self.api.send(user, "Send the video as a link in a text message.")
             return
         value = message["text"].strip()
-        if value == "/id":
+        command = re.fullmatch(
+            r"/(start|help|id)(?:@[A-Za-z0-9_]+)?(?:\s+.*)?",
+            value,
+            re.IGNORECASE | re.DOTALL,
+        )
+        action = command[1].lower() if command else None
+        if action == "id":
             await self.api.send(user, f"Your Telegram user ID is {user}.")
-        elif value in {"/start", "/help"}:
+        elif action in {"start", "help"}:
             await self.api.send(
                 user,
                 "Send one YouTube, Instagram Reel, or TikTok video link. "
@@ -246,7 +324,6 @@ class Bot:
                     user,
                     "Send one HTTPS link to a YouTube video, Instagram Reel, or TikTok video.",
                 )
-                self.last_message[user] = current
                 return
             menu = Menu(secrets.token_urlsafe(9), platform, url)
             reply = await self.api.send(
@@ -260,15 +337,18 @@ class Bot:
             )
             menu.message_id = reply["message_id"]
             self.menus[user] = menu
-        self.last_message[user] = current
 
     async def callback(self, query):
         message = query.get("message", {})
-        user = private_sender(message, query.get("from", {}))
-        if user not in self.allowed or not isinstance(query.get("id"), str):
+        user = self.authorized_private_sender(message, query.get("from", {}))
+        if user is None:
+            return
+        if not isinstance(query.get("id"), str):
+            LOG.info("telegram_update_ignored reason=invalid_callback")
             return
         data = query.get("data")
         if not isinstance(data, str):
+            LOG.info("telegram_update_ignored reason=missing_callback_data")
             return
         menu = self.menus.get(user)
         token, _, action = data.partition(":")

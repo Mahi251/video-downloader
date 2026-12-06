@@ -21,6 +21,12 @@ If using **New → Web Service** instead, select the **Free** instance explicitl
 - Uploads to Telegram count toward Render’s outbound allowance. Render can suspend free services that generate unusually high outbound traffic. With no payment method, crossing the included bandwidth suspends the service for the rest of the month. Review the Billing and Metrics views after the first few test downloads. [Render billing FAQ](https://render.com/docs/faq) · [Render outbound policy](https://render.com/docs/free#service-initiated-traffic-threshold)
 - Some platforms block data-center IPs or require sign-in. Use short authorized public samples for the first tests. The bot does not use account cookies or private content.
 
+## Diagnose a silent bot
+
+After the service wakes, `/healthz` returns `ok` and includes the deployed revision and the result of the app's latest startup webhook check in its response headers. `X-ClipFetch-Webhook: verified` means Telegram reported the expected URL, update types and connection limit. `X-ClipFetch-Delivery` reports whether the last check found a recent delivery error. An empty error history cannot confirm that a message reached Telegram.
+
+Send `/start` in a private chat and check Render Logs. The logs show the bot username, whether the webhook URL and subscriptions match, the pending update count, and a sanitized delivery error code. For each update, look for `telegram_webhook_received`, followed by `telegram_authorization` and any `telegram_api_error`. A `sender_not_allowlisted` entry means the sending account is different from the configured account. A `bot_blocked` entry means Telegram rejected the outbound reply because that account blocked the bot. Logs exclude chat IDs, messages, tokens, and webhook secrets.
+
 ## Run the tests
 
 Requires Python 3.12, FFmpeg, ffprobe and OpenSSL. Media and Telegram fixtures are local and use no production token.

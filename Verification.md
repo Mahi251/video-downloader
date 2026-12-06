@@ -1,6 +1,6 @@
 # Verification
 
-All 19 tests passed on Debian with Python 3.12 and the pinned dependencies installed in a fresh virtual environment.
+All 21 tests passed on Debian with Python 3.12 and the pinned dependencies installed in a fresh virtual environment.
 
 | Check | Result |
 | --- | --- |

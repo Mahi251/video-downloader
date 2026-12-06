@@ -54,10 +54,18 @@ class Job:
     file: Path | None = None
     size: int = 0
     finished: float = 0
+    stage: str = "queued"
+    reason: str = ""
 
 
 class JobFailure(Exception):
-    pass
+    def __init__(self, message, reason="worker_error"):
+        super().__init__(message)
+        self.reason = (
+            reason
+            if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,40}", reason)
+            else "worker_error"
+        )
 
 
 async def run_worker(job, report):
@@ -106,12 +114,15 @@ async def run_worker(job, report):
                 else "worker_error",
             )
             raise JobFailure(
-                result.get("error") or "I couldn’t prepare the video. Try again."
+                result.get("error") or "I couldn’t prepare the video. Try again.",
+                reason,
             )
         return result.get("file")
     except TimeoutError:
         LOG.info("media_job_failed platform=%s reason=timeout", job.platform)
-        raise JobFailure("This video took too long. Try a shorter one.") from None
+        raise JobFailure(
+            "This video took too long. Try a shorter one.", "worker_timeout"
+        ) from None
     finally:
         if process is None:
             process = await asyncio.shield(spawn)
@@ -204,6 +215,7 @@ class Downloads:
                         "There isn’t enough room to prepare this video right now. Try again in a moment."
                     )
                 job.state = "working"
+                job.stage = "extracting"
                 job.message = "Opening the video link…"
                 LOG.info("media_job_started platform=%s", job.platform)
                 name = await self.run(job, partial(self.report, job))
@@ -225,6 +237,7 @@ class Downloads:
                 job.message = "Your video is ready."
             except JobFailure as error:
                 job.state = "failed"
+                job.reason = error.reason
                 job.message = str(error)
             except Exception as error:  # noqa: BLE001 - never log media URLs or error bodies
                 job.state = "failed"
@@ -243,6 +256,7 @@ class Downloads:
     def report(self, job, event):
         stage = event.get("stage")
         if isinstance(stage, str) and re.fullmatch(r"[a-z_]{1,32}", stage):
+            job.stage = stage
             fields = {
                 key: event[key]
                 for key in (
@@ -349,6 +363,8 @@ def create_app(*, run=run_worker, trust_proxy=False, origin="", revision=""):
             )
         message = job.message or "Waiting in line…"
         result = {"state": job.state, "progress": job.progress, "message": message}
+        if job.state == "failed":
+            result.update(stage=job.stage, reason=job.reason or "internal_error")
         if job.state == "ready":
             result["download"] = f"/api/jobs/{job.key}/file"
         return web.json_response(result, headers=SECURE_HEADERS)

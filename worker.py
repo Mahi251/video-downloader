@@ -55,6 +55,14 @@ def classify(raw):
     raw = str(raw).lower()
     for markers, code in (
         (
+            ("blocked media domain", "blocked non-public media address"),
+            "delivery_host_rejected",
+        ),
+        (
+            ("unable to extract webpage video data", "unable to find video data"),
+            "platform_response_unrecognized",
+        ),
+        (
             ("file too large", "exceeds the size limit", "larger than max-filesize"),
             "too_large",
         ),
@@ -69,6 +77,7 @@ def classify(raw):
                 "login",
                 "log in",
                 "private",
+                "blocked from accessing",
             ),
             "platform_restricted",
         ),
@@ -106,7 +115,8 @@ def guard_dns(platform, resolve):
                 records.append(record)
         if not records:
             raise socket.gaierror(socket.EAI_NONAME, "Blocked non-public media address")
-        return records
+        # Prefer IPv4 when both families are offered to avoid a slow IPv6 fallback.
+        return sorted(records, key=lambda item: item[0] != socket.AF_INET)
 
     return lookup
 
@@ -163,6 +173,10 @@ def failure_message(code):
         return "This video is too large for the free service. Try a shorter video."
     if code in {"network_timeout", "network_error"}:
         return "The video site took too long to respond. Try again in a moment."
+    if code == "delivery_host_rejected":
+        return "This video uses a delivery address the service doesn’t accept. Try another public link."
+    if code == "platform_response_unrecognized":
+        return "The platform didn’t provide a video for this link. Try another public link."
     if code == "not_found":
         return "I couldn’t find that video. Check that the link still opens."
     return "I couldn’t download that video. Try another public link."
@@ -172,17 +186,26 @@ def fetch_video(platform, url, *, downloader=PlatformDL, plans_for=download_plan
     logger = QuietLogger()
     options = options_for(platform, logger)
     started = time.monotonic()
-    try:
-        with downloader(options) as runner:
-            info = runner.extract_info(url, download=False)
-    except DownloadError as error:
-        code = logger.error_code if logger.error_code != "unknown" else classify(error)
-        emit(
-            stage="extraction_failed",
-            reason=code,
-            elapsed_ms=int((time.monotonic() - started) * 1000),
-        )
-        raise MediaError(failure_message(code), code) from None
+    for attempt in (1, 2):
+        logger.error_code = "unknown"
+        try:
+            with downloader(options) as runner:
+                info = runner.extract_info(url, download=False)
+        except DownloadError as error:
+            code = (
+                logger.error_code if logger.error_code != "unknown" else classify(error)
+            )
+            emit(
+                stage="extraction_failed",
+                reason=code,
+                attempt=attempt,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+            if attempt == 1 and code in {"network_timeout", "network_error"}:
+                continue
+            raise MediaError(failure_message(code), code) from None
+        else:
+            break
     if not isinstance(info, dict):
         raise MediaError("I couldn’t open that public video.", "no_metadata")
     if reason := reject_media(info):

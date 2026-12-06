@@ -173,6 +173,24 @@ class WebsiteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 403)
         self.assertEqual(self.ran, [])
 
+    async def test_user_friendly_errors_include_safe_diagnostic_codes(self):
+        async def failed_download(job, report):
+            report({"stage": "extraction_failed", "reason": "platform_restricted"})
+            raise server.JobFailure("Try another public video.", "platform_restricted")
+
+        async with TestClient(TestServer(create_app(run=failed_download))) as client:
+            response = await client.post("/api/jobs", json={"url": SHORT})
+            identifier = (await response.json())["id"]
+            async with asyncio.timeout(2):
+                while True:
+                    status = await (await client.get(f"/api/jobs/{identifier}")).json()
+                    if status["state"] == "failed":
+                        break
+                    await asyncio.sleep(0.01)
+            self.assertEqual(status["reason"], "platform_restricted")
+            self.assertEqual(status["stage"], "extraction_failed")
+            self.assertEqual(status["message"], "Try another public video.")
+
     async def test_rate_limit_and_finished_file_cleanup(self):
         with tempfile.TemporaryDirectory() as folder:
             manager = Downloads(Path(folder), None)
